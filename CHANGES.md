@@ -164,3 +164,7 @@ Approx. dates for all entries: December 2026.
   the installed `sdl2.pc`, and `ios/gen-cross.sh` no longer sets
   `cmake_prefix_path`, so Meson resolves SDL2 through pkg-config like
   every other dependency here.
+- `ios/Info.plist` declares `UIDeviceFamily` (iPhone and iPad) and
+  `MinimumOSVersion` 15.0: without a device family, iOS would run the
+  app in the letterboxed iPhone compatibility mode on iPad instead of
+  fullscreen at the native resolution.

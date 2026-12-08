@@ -1,0 +1,317 @@
+# Infinite canvas — design note (port v100.2.0)
+
+Written before the core surgery, as the plan the implementation follows.
+Deviations discovered during implementation are recorded at the bottom of
+this file, in the open, rather than silently absorbed.
+
+## 1. What is being built
+
+The fixed 612×384 world is replaced by an unbounded grid of **chunks**.
+Each chunk is one classic screen: 612×384 cells (153×96 air cells), simulated
+by one completely unmodified upstream `Simulation` instance. A sparse hash
+map keyed by chunk coordinates holds the chunks that exist. The player starts
+in the chunk at the origin — the classic screen, behaving as it always has —
+and can travel in any direction without limit. New chunks are created empty
+the first time something reaches them.
+
+This is a storage / activation / composition layer around the existing
+engine, not a rewrite of the engine's insides. Every element's update code,
+every fixed array inside `Simulation`, and the per-chunk save machinery are
+upstream code running unchanged. The price of that choice, and exactly where
+it is paid, is listed in §9 (approximations). The alternative — rewriting
+every element to index sparse structures — would have meant re-proving
+235,000 lines of element behaviour; this design keeps the engine's behaviour
+intact inside a chunk and defines explicit, tested treatments for the seams
+between chunks.
+
+## 2. Coordinates and chunk keying
+
+- **World cell coordinates** are signed 32-bit integers (x, y). The world is
+  therefore ±2.1 billion cells on each axis — about ±3.5 million chunks.
+  "Infinite" means: no edge exists anywhere a player can reach; the
+  coordinate limit is documented here rather than hidden.
+- **Chunk key** = (cx, cy), where cx = floor_div(wx, 612),
+  cy = floor_div(wy, 384) (floor division, so negative coordinates key
+  correctly). Local cell = (wx − 612·cx, wy − 384·cy) ∈ [0,612)×[0,384).
+  Keys are packed into one int64 for the unordered_map.
+- **Chunk size** = exactly one classic screen, 612×384. Reasons: one chunk is
+  one `Simulation` with zero engine changes; chunk borders fall exactly on
+  air-cell borders (612 = 153·4, 384 = 96·4), so the air grids of two
+  neighbouring chunks meet cell-to-cell with no resampling; the starting
+  chunk *is* the classic world, which gives existing scenes and tests a
+  home; and a chunk is the unit the existing `Simulation::Save` /
+  `Simulation::Load` machinery already serialises (see §8).
+- The **view transform** keeps world offsets as integers end-to-end. The
+  phase-1 (v100.1.4) pipeline converts a pointer to *frame* coordinates in
+  float (small numbers, exact enough), then the integer camera offset is
+  added to get world coordinates — float precision never touches large
+  world values. Cell precision is therefore exact at any distance from the
+  origin.
+
+## 3. Chunk lifecycle
+
+A chunk is in exactly one of three states:
+
+- **Absent** — never created, or created and later found completely empty
+  and dropped. Absent chunks cost nothing and behave as empty space.
+- **Resident** — a live `Simulation` instance exists. Resident chunks are
+  the only ones that can change.
+- **Sleeping** — no live instance; the chunk's full state is held as a
+  serialised snapshot (the chunk's own `GameSave`, §8) in memory, and in
+  the world save file when the world is saved. Sleeping chunks do not
+  simulate. Waking one is `Simulation::Load` from its snapshot.
+
+Transitions:
+
+- **Allocate on first write.** Any edit, handover, or coupling that would
+  put matter into an absent chunk creates it (resident, empty) first.
+  Merely looking at empty space does not allocate.
+- **Residency set.** The chunks intersecting the camera window, plus their
+  8-neighbourhood, are kept resident (the *active box*). At most
+  2×2 chunks intersect the window, so the active box is at most 4×4.
+- **Sleep.** A resident chunk leaves the active box → it becomes a sleep
+  candidate. It actually sleeps when it has shown no activity (particle
+  motion, temperature change, handover, edit) for 600 ticks, so a scene the
+  player just left keeps simulating briefly and a fire near a border is not
+  frozen mid-spread the instant the camera moves. Sleeping serialises the
+  chunk and frees the instance.
+- **Budgets (hard, visible — see §7).** At most 16 resident chunks. If
+  allocation would exceed that, the least-recently-active resident chunk
+  outside the active box is force-slept first; the active box itself is
+  never force-slept.
+
+Per-instance memory is dominated by the fixed particle array
+(235,008 `Particle`s); the resident cap exists because of it. The cap and
+the measured instance size are stated in CHANGES.md for the release.
+
+## 4. Simulation order
+
+Each tick, the world ticks every resident chunk once, in a deterministic
+order (sorted by cy, then cx), then performs the seam exchanges of §5.
+Consequences, stated plainly:
+
+- Inside a chunk, a tick is exactly the classic tick.
+- An interaction that crosses a seam resolves at best one tick later than
+  it would inside one chunk, because the neighbour has already ticked (or
+  is about to) when the exchange happens. This is the iteration-order
+  approximation §9 refers to; behaviour parity inside the starting region
+  is approximate, never bit-exact, once anything crosses its borders.
+
+## 5. The seams — what crosses a chunk border, and how
+
+Chunk borders are **soft**: they are not walls, not void, not wrap. Each
+crossing mechanism is explicit:
+
+### 5.1 Particles (pmap) and photons (photons)
+
+Element movement code inside a chunk sees the chunk's own arrays, so a
+particle cannot walk itself across a border mid-update. Instead, after
+each chunk ticks, the world scans the chunk's 1-cell border frame:
+
+- A particle sitting in a border cell whose velocity (or photon velocity)
+  carries it out of the chunk is **handed over**: it is removed here and
+  recreated in the neighbour chunk at the wrapped local position with its
+  full particle state (type, temperature, velocity, life, ctype, tmp
+  fields, decoration colour) preserved, registered in the neighbour's pmap
+  (or photons map, for photons) exactly as `Simulation::Load` registers
+  loaded particles.
+- If the neighbour chunk is absent, it is allocated (matter has arrived).
+  If the neighbour is full (235,008 particles), the particle stays where
+  it is and the refusal is counted (§7) — matter is never silently deleted
+  by a handover.
+- Known limit: a photon moving many cells per tick can be consumed by the
+  chunk's own edge handling inside its update before the border scan sees
+  it. Fast photons may therefore die at a seam that a slower one would
+  cross. Recorded in §9.
+
+### 5.2 Heat
+
+Conductive contact between two particles on opposite sides of a seam
+cannot happen inside either chunk's update. The world performs it instead:
+after each tick, for every pair of facing border cells across a seam, if
+both hold particles, their temperatures are moved toward each other by the
+same conduction step the engine applies between adjacent particles. The
+ambient-heat grid (`hv`) is seam-relaxed like air (§5.3). A fire burning
+against a border therefore heats — and can ignite — fuel on the other
+side; the ignition test in the verification suite exercises exactly this.
+
+### 5.3 Air: pressure and velocity (pv, vx, vy, fvx, fvy) and ambient heat
+
+Global whole-map air diffusion cannot exist in an unbounded world; each
+chunk runs the upstream air solver over its own 153×96 grid. Upstream's
+solver treats the grid edge as a boundary; left alone, every chunk border
+would act as a wall to airflow. The world's seam treatment, applied after
+each tick between every pair of horizontally or vertically adjacent
+resident chunks, is a bounded relaxation on the two air-cell columns (or
+rows) facing the seam:
+
+- pressure `pv`: both cells are set to their mean;
+- velocity: the components are averaged pairwise (the face velocity across
+  a seam is thus single-valued, which is what keeps pressure from
+  accumulating at seams);
+- fan velocity (`fvx`, `fvy`) and ambient heat (`hv`): averaged the same
+  way.
+
+Averaging is a convex combination: it cannot create energy or overshoot,
+so seams cannot make pressure explode; they can only diffuse it, which is
+the documented approximation — air crosses seams by relaxation, one tick
+behind, and large pressure systems spanning many chunks equalise more
+slowly than they would in one grid. A sleeping or absent neighbour means
+no exchange: the border behaves as the classic edge does until the
+neighbour exists and wakes.
+
+### 5.4 Newtonian gravity
+
+The gravity grid (`grav` mass/mask/force planes) and its FFT solver are
+per-chunk, unchanged. Gravity sources act only within their own chunk.
+A massive object in one chunk does not attract particles in the next.
+Documented in §9; at the origin this matches classic behaviour everywhere
+except within one chunk-width of the starting screen's borders.
+
+### 5.5 Walls (bmap / emap)
+
+Walls are per-chunk data with no cross-chunk semantics to preserve: a wall
+drawn on a border cell is a wall in that chunk, full stop. Wall *tools*
+route per point like particle tools (§6), so a wall line drawn across a
+seam lands in both chunks.
+
+### 5.6 What replaces the world edge
+
+Nothing — that is the point. The classic `edgeMode` (void / wrap / solid)
+described what the border of the world did. In the chunked world there is
+no world border; per-chunk internal edge handling is superseded by §5.1
+handover wherever a neighbour exists or can be allocated. `edgeMode`
+survives as a stored setting but has no effect in the chunked world; the
+one visible consequence is at a *sleeping* frontier: matter reaching the
+border of the known world allocates the next chunk rather than meeting an
+edge, so even the frontier is soft.
+
+## 6. Positioned entities
+
+- **Signs** live in their chunk's `signs` vector with chunk-local
+  coordinates, are rendered when their chunk is rendered, and are edited
+  when their chunk is the focus chunk (§7). A sign's world position is its
+  chunk key plus its local position; nothing about the sign format changes.
+- **Stickmen / fighters** (`player`, `player2`, `fighters` state) belong to
+  the chunk that spawned them. STKM/FIGH particles are **excluded from
+  handover**: a stickman treats a seam as an edge. Its player state can
+  therefore never be stranded in a different chunk from its particle.
+  Documented in §9.
+- **Portals and wireless channels** (`portalp`, `wireless`) are per-chunk
+  state. Portal pairs link only within one chunk. Documented in §9.
+- **Game of Life state** (`gol` grid) is per-chunk; GoL patterns do not
+  propagate across seams. Documented in §9.
+
+## 7. Focus chunk, budgets, and honesty about freezing
+
+Upstream code everywhere expects one `Simulation`. The world therefore
+maintains a **focus chunk**: the chunk containing the camera window's
+centre. `GameModel`'s simulation pointer is the focus chunk's instance, so
+the HUD sample, Lua, snapshots/undo, and every read path see the focus
+chunk — undo restores the focus chunk only. Editing tools do *not* go
+through the focus pointer: the controller's editing entry points translate
+frame coordinates to world coordinates and call the world's editing
+facade, which splits every stroke by chunk:
+
+- brush strokes and wall/deco painting: applied per brush point, each
+  point routed to its chunk's instance at local coordinates;
+- lines and boxes: rasterised in world coordinates, applied per point;
+- flood fill: runs inside the chunk it starts in and does not cross seams
+  (a fill is a recursive walk of one chunk's pmap);
+- everything else (property tools with a radius, sampling) applies the
+  same per-point routing where the upstream tool is point-based; a tool
+  that is not point-based operates on the focus chunk. §9 lists this.
+
+**Budgets, surfaced, never silent:**
+
+- Resident chunks: hard cap 16 (§3); force-sleeps are counted.
+- Per-chunk particles: the classic 235,008 cap, unchanged; handover
+  refusals due to a full neighbour are counted.
+- When any budget bites — a force-sleep, a refused handover, a sleeping
+  chunk skipped by a tick — a line is printed to the console/log and the
+  counters are included in the world's diagnostics, which the debug HUD
+  shows (chunks resident / sleeping, total particles) where the HUD text
+  is assembled. Freezing is therefore always visible behaviour with a
+  stated cause, never a mystery slowdown.
+
+## 8. Rendering the visible window
+
+The camera window is the classic 612×384 sim area of the frame, positioned
+in the world by an integer offset (the camera). The v100.1.4 presentation
+transform (zoom/pan over the frame, one shared transform for display and
+input) is unchanged and sits on top of this: the frame is assembled from
+chunks first, then presented exactly as before.
+
+Assembly, per frame: for each chunk intersecting the window (at most
+2×2), the renderer renders that chunk's instance into its frame, and the
+intersection rectangle is copied into the output frame at its window
+offset. Signs, walls, particles, air displays — everything the renderer
+draws from a simulation — therefore appear for every visible chunk.
+Renderer accumulation state (fire glow, persistent display modes,
+gravitational lensing) is shared across the per-chunk passes, so those
+display modes are approximate across seams; the plain display modes are
+exact. Threaded rendering is disabled in the chunked world (the renderer
+thread holds one simulation; the composite pass runs on the main thread).
+
+## 9. Approximations vs the fixed-grid engine (the honest list)
+
+1. **Air** crosses seams by per-tick relaxation (§5.3), not by one global
+   solve. Slower equalisation across many chunks; no explosion, by
+   construction.
+2. **Cross-chunk interactions resolve one tick late** (§4); chunk tick
+   order is fixed (cy, cx), not the classic single scan.
+3. **Fast photons may die at seams** (§5.1).
+4. **Newtonian gravity does not cross chunk borders** (§5.4).
+5. **Stickmen do not migrate**; portals/wireless and GoL are per-chunk
+   (§6).
+6. **Flood fill stops at seams**; non-point-based tools act on the focus
+   chunk; undo covers the focus chunk (§7).
+7. **Display accumulation modes** (fire glow blending, persistent,
+   lensing) are approximate across seams (§8).
+8. Behaviour parity inside the starting region is therefore **approximate**
+   — identical until something interacts with a border, and close (one
+   tick of latency) thereafter. It is never claimed to be bit-parity.
+
+## 10. Saves
+
+- **New format.** A world save is a container: magic `TPTW`, a format
+  version, world metadata (camera position, tick count), then for every
+  existing chunk — resident chunks serialised live, sleeping chunks from
+  their snapshots — its key and its chunk snapshot (the upstream OPS
+  serialisation of that chunk, via `Simulation::Save` /
+  `GameSave::serialiseOPS`, including pressure and ambient heat). World
+  saves are written with the extension **`.ptw`**.
+- **Desktop saves cannot represent an infinite world** and are not
+  extended. Instead, **import-at-origin is implemented**: loading a
+  standard `.cps` / `.stm` places its contents into the origin chunk
+  (cleared first) at block offset (0, 0), using the existing
+  `Simulation::Load`. Everything outside the origin chunk is untouched;
+  saving afterwards writes the world format.
+- Loading a `.ptw` rebuilds the chunk map; chunks load as sleeping
+  snapshots except the active box around the saved camera, which wakes.
+
+## 11. Verification (automated, in the repo)
+
+A headless test program (`chunk_tests`, built from the simulation library
+plus the world code, run on a Linux CI job and locally) checks:
+
+1. chunk allocate / sleep / wake round-trip preserves contents;
+2. world save → load round-trip of a scene spanning three chunks
+   (particles, walls, pressure) is exact;
+3. a particle with velocity toward a seam crosses into the neighbour
+   chunk, and total particle count across both chunks is conserved;
+4. heat crosses a seam: fuel on the far side of a border ignites from a
+   fire on the near side (plus an exact check of the border temperature
+   exchange step);
+5. air coupling: a pressurised chunk leaks pressure into its neighbour
+   across the seam, and after 200 ticks every pressure value in both
+   chunks is finite and bounded;
+6. origin regression: a lone origin chunk runs a classic scene (sand
+   falls and piles) unchanged.
+
+The iOS CI job remains the compile gate for the whole game, integration
+code included.
+
+## 12. Deviations from this note
+
+(Recorded during implementation; empty at first commit.)

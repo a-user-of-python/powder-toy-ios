@@ -142,6 +142,22 @@ static void CalculateMousePosition(int *x, int *y)
 // more than the full height of the bottom tool strip, which is why
 // the element palette could not be tapped at all while mid-screen
 // menus still worked (third device verdict). See CHANGES.md.
+//
+// Port v100.1.4 adds pinch zoom of the view. The zoom is a camera over
+// this same transform, never a second mapping: the view state is a
+// zoom factor and a pan (in game coordinates), and
+// TouchApplyDisplayTransform folds them into the same renderer state —
+// scale = base scale x zoom, viewport origin = base origin - pan x
+// scale, viewport size = the game size x scale — so presentation,
+// TouchToLogical, SDL's own mouse conversion and SetTextInputRect all
+// keep inverting exactly what is on screen, at any zoom and pan. The
+// base transform (the zoom-1 state for the current output) is
+// captured from SDL's own state rather than recomputed, so the zoomed
+// state cannot drift from the base it extends. Only the view changes:
+// the simulation grid, saves and element behaviour are untouched. The
+// self-check below probes the visible region (not just the full game
+// frame) and runs when the view settles after a zoom or pan, as well
+// as on output geometry changes.
 
 // Convert a normalised touch position (0..1 across the window) to
 // game coordinates, through the renderer's current transform state.
@@ -160,17 +176,163 @@ static bool TouchStretchActive(int outW, int outH)
 	return outW > 0 && outW >= outH && outW * WINDOWH != outH * WINDOWW;
 }
 
-// [port] Proof, run once per output geometry and printed to stderr
-// (visible in the device console log), that the input transform is
-// the display transform. For probe points at the game corners, the
-// centre and the edge midpoints:
-//   - coverage, in stretch mode: the point's window position must be
-//     the same fraction of the window as the point is of the game —
-//     the property the v100.1.1 build violated, because its input
-//     conversion still described a letterboxed image inside the
-//     stretched display;
-//   - agreement: TouchToLogical must map that window position back
-//     to the probe point itself.
+// [port] The pinch-zoom view state (v100.1.4): a zoom factor and the
+// game-coordinate point the visible region is anchored at. The pan is
+// the game point that sits at the base transform's origin; the game
+// point under any output position is pan + (base-frame position) /
+// zoom, where the base frame measures an output position in game
+// units at zoom 1: (output px - base origin) / base scale.
+constexpr float touchViewZoomMax = 8.0f;
+static float touchViewZoom = 1.0f;
+static float touchViewPanX = 0.0f;
+static float touchViewPanY = 0.0f;
+
+// The base transform for the current output, captured from SDL's own
+// state (see TouchCaptureBase) so the zoomed state extends exactly
+// what SDL installed at zoom 1.
+static bool touchBaseValid = false;
+static bool touchBaseStretch = false;
+static int touchBaseOutW = 0, touchBaseOutH = 0;
+static float touchBaseScaleX = 1.0f, touchBaseScaleY = 1.0f;   // output px per game px at zoom 1
+static float touchBaseOriginX = 0.0f, touchBaseOriginY = 0.0f; // output px of game (0, 0) at zoom 1
+static SDL_Renderer *touchBaseRenderer = nullptr;
+
+// What TouchApplyDisplayTransform last installed, so unchanged state
+// is not re-issued every frame; and whether the viewport currently
+// holds a zoom state that the rest state must explicitly reset.
+static SDL_Renderer *touchAppliedRenderer = nullptr;
+static int touchAppliedOutW = -1, touchAppliedOutH = -1;
+static float touchAppliedZoom = -1.0f;
+static int touchAppliedPanX = 0, touchAppliedPanY = 0;
+static bool touchViewportCustomised = false;
+
+// The self-check runs when the view has settled: set on output
+// geometry changes and by the gesture layer when a zoom/pan gesture
+// ends or the view is reset; cleared when the check runs. While a
+// gesture is active the flag is held off so a pinch does not spam it.
+static bool touchCheckPending = true;
+static bool touchViewGestureActive = false;
+
+// Keep the visible region over the game: on each axis, if the region
+// is at least as large as the game (low zoom in the letterboxed
+// orientation, where the bars are part of the region) it is centred
+// on the game, otherwise it is clamped inside it.
+static void TouchClampViewPan()
+{
+	if (!touchBaseValid)
+	{
+		touchViewPanX = 0.0f;
+		touchViewPanY = 0.0f;
+		return;
+	}
+	float z = touchViewZoom;
+	auto clampAxis = [z](float pan, float origin, float baseScale, int out, float game) {
+		float span = float(out) / (baseScale * z);
+		float off = origin / (baseScale * z);
+		float left = pan - off; // visible region's left edge, game coords
+		if (span >= game)
+		{
+			left = (game - span) / 2.0f;
+		}
+		else if (left < 0.0f)
+		{
+			left = 0.0f;
+		}
+		else if (left > game - span)
+		{
+			left = game - span;
+		}
+		return left + off;
+	};
+	touchViewPanX = clampAxis(touchViewPanX, touchBaseOriginX, touchBaseScaleX, touchBaseOutW, float(WINDOWW));
+	touchViewPanY = clampAxis(touchViewPanY, touchBaseOriginY, touchBaseScaleY, touchBaseOutH, float(WINDOWH));
+}
+
+// Convert a normalised touch position (0..1 across the window) to the
+// base frame: its position in game units at zoom 1.
+static void TouchNormalisedToBase(float nx, float ny, float &u, float &v)
+{
+	if (!touchBaseValid)
+	{
+		u = nx * float(WINDOWW);
+		v = ny * float(WINDOWH);
+		return;
+	}
+	u = (nx * float(touchBaseOutW) - touchBaseOriginX) / touchBaseScaleX;
+	v = (ny * float(touchBaseOutH) - touchBaseOriginY) / touchBaseScaleY;
+}
+
+// Zoom about a normalised anchor position: the game point under the
+// anchor stays under the anchor. Used by the pinch gesture with the
+// pinch midpoint as the anchor.
+static void TouchViewZoomAt(float newZoom, float anchorNx, float anchorNy)
+{
+	if (!touchBaseValid)
+	{
+		return;
+	}
+	float u, v;
+	TouchNormalisedToBase(anchorNx, anchorNy, u, v);
+	float gx = touchViewPanX + u / touchViewZoom;
+	float gy = touchViewPanY + v / touchViewZoom;
+	if (newZoom < 1.0f)
+	{
+		newZoom = 1.0f;
+	}
+	if (newZoom > touchViewZoomMax)
+	{
+		newZoom = touchViewZoomMax;
+	}
+	touchViewZoom = newZoom;
+	if (newZoom <= 1.0f)
+	{
+		touchViewPanX = 0.0f;
+		touchViewPanY = 0.0f;
+		return;
+	}
+	touchViewPanX = gx - u / newZoom;
+	touchViewPanY = gy - v / newZoom;
+	TouchClampViewPan();
+}
+
+// Pan by a normalised midpoint delta (a two-finger drag): the game
+// point under the midpoint tracks the midpoint.
+static void TouchViewPanBy(float dNx, float dNy)
+{
+	if (!touchBaseValid || touchViewZoom <= 1.0f)
+	{
+		return;
+	}
+	touchViewPanX -= dNx * float(touchBaseOutW) / touchBaseScaleX / touchViewZoom;
+	touchViewPanY -= dNy * float(touchBaseOutH) / touchBaseScaleY / touchViewZoom;
+	TouchClampViewPan();
+}
+
+static void TouchViewReset()
+{
+	touchViewZoom = 1.0f;
+	touchViewPanX = 0.0f;
+	touchViewPanY = 0.0f;
+	touchCheckPending = true;
+}
+
+// [port] Proof, printed to stderr (visible in the device console
+// log), that the input transform is the display transform, at the
+// current zoom and pan as well as at rest. The probes are the
+// corners, the centre and the edge midpoints of the *visible region*
+// (which is the whole game frame at zoom 1):
+//   - coverage, in stretch mode: a probe's window position must be
+//     the same fraction of the window as the probe is of the visible
+//     region — the property the v100.1.1 build violated, because its
+//     input conversion still described a letterboxed image inside
+//     the stretched display;
+//   - agreement: the conversion pair must map each probe back to
+//     itself — within 1 game px through the float conversion
+//     (SDL_RenderWindowToLogical on the window position
+//     SDL_RenderLogicalToWindow produced), and within 2 game px
+//     through TouchToLogical itself, whose extra slack is the
+//     integer quantisation of the event path (window points and the
+//     final int conversion), not transform error.
 static void TouchCheckTransform(bool stretch, int outW, int outH)
 {
 	int winW = 0, winH = 0;
@@ -179,49 +341,61 @@ static void TouchCheckTransform(bool stretch, int outW, int outH)
 	{
 		return;
 	}
-	static const int probes[][2] = {
-		{ 0, 0 }, { WINDOWW - 1, 0 }, { 0, WINDOWH - 1 }, { WINDOWW - 1, WINDOWH - 1 },
-		{ WINDOWW / 2, WINDOWH / 2 },
-		{ WINDOWW / 2, 0 }, { WINDOWW / 2, WINDOWH - 1 },
-		{ 0, WINDOWH / 2 }, { WINDOWW - 1, WINDOWH / 2 },
+	float left = 0.0f, top = 0.0f;
+	float spanX = float(WINDOWW), spanY = float(WINDOWH);
+	if (touchBaseValid)
+	{
+		spanX = float(touchBaseOutW) / (touchBaseScaleX * touchViewZoom);
+		spanY = float(touchBaseOutH) / (touchBaseScaleY * touchViewZoom);
+		left = touchViewPanX - touchBaseOriginX / (touchBaseScaleX * touchViewZoom);
+		top = touchViewPanY - touchBaseOriginY / (touchBaseScaleY * touchViewZoom);
+	}
+	static const float fractions[][2] = {
+		{ 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 1.0f, 1.0f },
+		{ 0.5f, 0.5f },
+		{ 0.5f, 0.0f }, { 0.5f, 1.0f },
+		{ 0.0f, 0.5f }, { 1.0f, 0.5f },
 	};
 	bool ok = true;
-	for (auto &probe : probes)
+	for (auto &frac : fractions)
 	{
+		float gx = left + frac[0] * spanX;
+		float gy = top + frac[1] * spanY;
 		int wx = 0, wy = 0;
-		SDL_RenderLogicalToWindow(sdl_renderer, float(probe[0]), float(probe[1]), &wx, &wy);
+		SDL_RenderLogicalToWindow(sdl_renderer, gx, gy, &wx, &wy);
 		if (stretch)
 		{
-			int expectX = int(float(probe[0]) / float(WINDOWW) * float(winW));
-			int expectY = int(float(probe[1]) / float(WINDOWH) * float(winH));
-			if (std::abs(wx - expectX) > 2 || std::abs(wy - expectY) > 2)
+			if (std::abs(float(wx) / float(winW) - frac[0]) > 0.01f ||
+			    std::abs(float(wy) / float(winH) - frac[1]) > 0.01f)
 			{
 				ok = false;
 			}
 		}
+		float fx = 0.0f, fy = 0.0f;
+		SDL_RenderWindowToLogical(sdl_renderer, wx, wy, &fx, &fy);
+		if (std::abs(fx - gx) > 1.0f || std::abs(fy - gy) > 1.0f)
+		{
+			ok = false;
+		}
 		int lx = 0, ly = 0;
 		TouchToLogical(float(wx) / float(winW), float(wy) / float(winH), lx, ly);
-		if (std::abs(lx - probe[0]) > 2 || std::abs(ly - probe[1]) > 2)
+		if (std::abs(float(lx) - gx) > 2.0f || std::abs(float(ly) - gy) > 2.0f)
 		{
 			ok = false;
 		}
 	}
-	fprintf(stderr, "[port] touch transform self-check (%s, output %dx%d): %s\n",
+	fprintf(stderr, "[port] touch transform self-check (%s, output %dx%d, zoom %.2f, pan %.0f,%.0f): %s\n",
 	        stretch ? "full-screen stretch" : "letterbox", outW, outH,
+	        double(touchViewZoom), double(touchViewPanX), double(touchViewPanY),
 	        ok ? "PASS" : "FAIL");
 }
 
-// Install the display transform for the current output size if it is
-// not already in place, and return whether the stretch is active.
-// Called from blit() every frame; querying the live renderer state
-// (rather than remembering what was set) makes it self-healing after
-// SDLSetScreen recreates the renderer, which resets the state to the
-// letterbox logical size.
-static bool TouchApplyDisplayTransform()
+// Install the zoom-1 (base) display transform for the current output
+// size if it is not already in place. This is exactly the state port
+// v100.1.3 shipped: the full-output stretch in landscape, the
+// logical-size letterbox otherwise.
+static void TouchInstallBaseTransform(bool stretch, int outW, int outH)
 {
-	int outW = 0, outH = 0;
-	SDL_GetRendererOutputSize(sdl_renderer, &outW, &outH);
-	bool stretch = TouchStretchActive(outW, outH);
 	int logicalW = 0, logicalH = 0;
 	SDL_RenderGetLogicalSize(sdl_renderer, &logicalW, &logicalH);
 	float scaleX = 1.f, scaleY = 1.f;
@@ -235,21 +409,139 @@ static bool TouchApplyDisplayTransform()
 			SDL_RenderSetLogicalSize(sdl_renderer, 0, 0);
 			SDL_RenderSetScale(sdl_renderer, wantX, wantY);
 		}
+		if (touchViewportCustomised)
+		{
+			// a zoomed frame left a camera viewport behind; the rest
+			// state wants the full-output one
+			SDL_RenderSetViewport(sdl_renderer, nullptr);
+			touchViewportCustomised = false;
+		}
 	}
 	else if (logicalW != WINDOWW || logicalH != WINDOWH)
 	{
+		// the logical-size install recomputes the viewport itself
 		SDL_RenderSetLogicalSize(sdl_renderer, WINDOWW, WINDOWH);
+		touchViewportCustomised = false;
 	}
-	static int checkedOutW = -1, checkedOutH = -1;
-	static bool checkedStretch = false;
-	if (outW != checkedOutW || outH != checkedOutH || stretch != checkedStretch)
+}
+
+// Capture the base transform from the renderer state that is
+// currently installed (the base install above must have run first).
+// The scale is read directly; the origin — the output position of
+// game (0, 0) — comes from SDL_RenderLogicalToWindow, converted from
+// window points to output pixels.
+static void TouchCaptureBase(bool stretch, int outW, int outH)
+{
+	float sx = 1.0f, sy = 1.0f;
+	SDL_RenderGetScale(sdl_renderer, &sx, &sy);
+	int wx = 0, wy = 0;
+	SDL_RenderLogicalToWindow(sdl_renderer, 0.0f, 0.0f, &wx, &wy);
+	int winW = 0, winH = 0;
+	SDL_GetWindowSize(sdl_window, &winW, &winH);
+	touchBaseScaleX = sx;
+	touchBaseScaleY = sy;
+	touchBaseOriginX = winW > 0 ? float(wx) * float(outW) / float(winW) : 0.0f;
+	touchBaseOriginY = winH > 0 ? float(wy) * float(outH) / float(winH) : 0.0f;
+	touchBaseStretch = stretch;
+	touchBaseOutW = outW;
+	touchBaseOutH = outH;
+	touchBaseRenderer = sdl_renderer;
+	touchBaseValid = true;
+}
+
+// Install the zoomed camera state over the captured base: no logical
+// size, scale = base scale x zoom, and a viewport whose origin is
+// base origin - pan x scale (so game point g is presented at
+// baseOrigin + (g - pan) x scale, exactly the mapping
+// TouchToLogical inverts) and whose size is the game size x scale
+// (so RenderCopy with no destination rect draws the whole texture
+// through it). SDL_RenderSetViewport stores the rect multiplied by
+// the current scale, so the rect is passed in game units; the pan is
+// quantised to whole game pixels, which is also the granularity the
+// self-check's 1 px agreement bound is stated in.
+static void TouchInstallZoomTransform()
+{
+	float z = touchViewZoom;
+	float sx = touchBaseScaleX * z;
+	float sy = touchBaseScaleY * z;
+	int panX = int(std::lround(touchViewPanX));
+	int panY = int(std::lround(touchViewPanY));
+	SDL_RenderSetLogicalSize(sdl_renderer, 0, 0);
+	SDL_RenderSetScale(sdl_renderer, sx, sy);
+	SDL_Rect vp;
+	vp.x = int(std::lround(touchBaseOriginX / sx)) - panX;
+	vp.y = int(std::lround(touchBaseOriginY / sy)) - panY;
+	vp.w = WINDOWW;
+	vp.h = WINDOWH;
+	SDL_RenderSetViewport(sdl_renderer, &vp);
+	touchViewportCustomised = true;
+	touchAppliedZoom = z;
+	touchAppliedPanX = panX;
+	touchAppliedPanY = panY;
+}
+
+// Install the display transform for the current output size and view
+// state, and return whether blit() should present through it (the
+// stretch, or any zoomed view) rather than through the upstream
+// letterbox path. Called from blit() every frame; deriving the state
+// from the live output size (rather than remembering what was set)
+// makes it self-healing after SDLSetScreen recreates the renderer,
+// which resets the state to the letterbox logical size.
+static bool TouchApplyDisplayTransform()
+{
+	int outW = 0, outH = 0;
+	SDL_GetRendererOutputSize(sdl_renderer, &outW, &outH);
+	if (outW <= 0 || outH <= 0)
 	{
-		checkedOutW = outW;
-		checkedOutH = outH;
-		checkedStretch = stretch;
+		return false;
+	}
+	bool stretch = TouchStretchActive(outW, outH);
+	bool geometryChanged = outW != touchAppliedOutW || outH != touchAppliedOutH ||
+	                       sdl_renderer != touchAppliedRenderer;
+	if (geometryChanged)
+	{
+		touchCheckPending = true;
+	}
+	if (touchViewZoom <= 1.0f)
+	{
+		TouchInstallBaseTransform(stretch, outW, outH);
+		TouchCaptureBase(stretch, outW, outH);
+		touchAppliedZoom = 1.0f;
+		touchAppliedPanX = 0;
+		touchAppliedPanY = 0;
+	}
+	else
+	{
+		if (!touchBaseValid || touchBaseOutW != outW || touchBaseOutH != outH ||
+		    touchBaseStretch != stretch || touchBaseRenderer != sdl_renderer)
+		{
+			// No base capture for this geometry: install the base
+			// state for one pass (nothing is presented with it —
+			// the zoom state below replaces it before the copy),
+			// capture it, and re-clamp the pan against the new
+			// spans before installing the camera over it.
+			TouchInstallBaseTransform(stretch, outW, outH);
+			TouchCaptureBase(stretch, outW, outH);
+			TouchClampViewPan();
+			touchAppliedZoom = -1.0f; // force the zoom install below
+		}
+		int panX = int(std::lround(touchViewPanX));
+		int panY = int(std::lround(touchViewPanY));
+		if (touchAppliedZoom != touchViewZoom || touchAppliedPanX != panX ||
+		    touchAppliedPanY != panY || geometryChanged)
+		{
+			TouchInstallZoomTransform();
+		}
+	}
+	touchAppliedOutW = outW;
+	touchAppliedOutH = outH;
+	touchAppliedRenderer = sdl_renderer;
+	if (touchCheckPending && !touchViewGestureActive)
+	{
+		touchCheckPending = false;
 		TouchCheckTransform(stretch, outW, outH);
 	}
-	return stretch;
+	return stretch || touchViewZoom > 1.0f;
 }
 #endif // TPT_IOS
 
@@ -258,11 +550,13 @@ void blit(pixel *vid)
 	SDL_UpdateTexture(sdl_texture, nullptr, vid, WINDOWW * sizeof (Uint32));
 #ifdef TPT_IOS
 	// [port] Present through the shared display/input transform (see
-	// TouchApplyDisplayTransform above). In stretch mode the renderer
-	// state already describes the full-output stretch, so a plain
-	// full-target copy fills the screen, and the state is left in
-	// place afterwards for input conversion. In letterbox mode the
-	// upstream path below runs, with the letterbox state installed.
+	// TouchApplyDisplayTransform above). When it manages the
+	// presentation (the landscape stretch, or any zoomed view) the
+	// renderer state already describes the mapping, so a plain
+	// full-target copy presents through it, and the state is left in
+	// place afterwards for input conversion. At rest in the letterbox
+	// orientation the upstream path below runs, with the letterbox
+	// state installed.
 	if (TouchApplyDisplayTransform())
 	{
 		SDL_RenderClear(sdl_renderer);
@@ -484,9 +778,18 @@ void SDLSetScreen()
 //                       finger; the desktop middle-click behaviour)
 //   two-finger tap   -> right click (draws with the secondary element,
 //                       the eraser by default)
-//   pinch            -> mouse wheel at the pinch midpoint (brush size, or
-//                       zoom window size while the zoom window is up)
-//   two-finger drag  -> mouse wheel at the midpoint (scrolls panels)
+//   two-finger double tap -> reset the view to full size (zoom 1)
+//   pinch in the simulation area
+//                    -> zoom the view (1x-8x), centred on the pinch
+//                       midpoint: the game point under the fingers
+//                       stays under the fingers. Since port v100.1.4
+//                       the pinch no longer resizes the brush; brush
+//                       size is set in the game's own brush menu.
+//   two-finger drag in the simulation area
+//                    -> pan the zoomed view
+//   pinch / two-finger drag starting outside the simulation area
+//                    -> mouse wheel at the midpoint, as before (scrolls
+//                       panels and menus; the view does not move)
 //
 // While a one-finger drag draws in the simulation, the game's own zoom
 // window (the desktop magnifier) is switched on and follows the finger, so
@@ -515,6 +818,9 @@ namespace
 	constexpr int touchPencilHoldRadius = 6;  // same for a Pencil: smaller (its tip has no settle transient), never 0
 	constexpr Uint32 touchLongPressMs = 450; // hold time for a long press (pick)
 	constexpr Uint32 touchTapMaxMs = 350;    // max duration of a two-finger tap
+	constexpr Uint32 touchDoubleTapMs = 400; // two two-finger taps this close together reset the view
+	constexpr float touchGestureTapDrift = 0.05f;   // max |pinch distance change| for a gesture to count as a tap
+	constexpr float touchGestureTapMidMove = 14.0f; // max midpoint movement (window points) for a gesture to count as a tap
 	constexpr int touchWheelStepPx = 12;     // pinch/drag distance per wheel step
 	constexpr float touchPencilPressureMin = 0.05f; // UITouch.force above this means Apple Pencil (fingers report 0 on iPad)
 	constexpr float touchPencilForceMax = 4.1667f;  // UITouch.maximumPossibleForce for Apple Pencil
@@ -527,6 +833,7 @@ namespace
 		bool consumed = false; // long press fired, or this finger is a gesture leftover
 		int startX = 0, startY = 0; // logical coordinates
 		int x = 0, y = 0;           // logical coordinates
+		float nx = 0, ny = 0;       // normalised window position (0..1)
 		Uint32 downTime = 0;
 		bool isPencil = false; // latched once this slot reports pressure (see TouchNotePressure)
 		float pressure = 0;    // last raw UITouch.force reported for this slot
@@ -537,12 +844,20 @@ namespace
 		TouchFinger fingers[2];
 		int fingerCount = 0;
 		bool gesture = false;      // two fingers are down
-		bool gestureMoved = false; // the gesture turned into a pinch/drag
+		bool gestureMoved = false; // the gesture turned into a pinch/drag (not a tap)
 		Uint32 gestureStartTime = 0;
 		int gestureLastDist = 0;
 		int gestureMidY = 0;
 		int pinchRemainder = 0; // pinch distance not yet emitted as wheel steps
 		int dragRemainder = 0;  // two-finger drag not yet emitted as wheel steps
+		bool gestureZoom = false;   // the gesture started in the simulation area: it zooms/pans the view
+		float gestureStartDist = 0; // finger distance (window points) at gesture start
+		float gestureLastDistF = 0; // finger distance at the previous motion event
+		float gestureStartMidNx = 0, gestureStartMidNy = 0; // normalised midpoint at gesture start
+		float gestureLastMidNx = 0, gestureLastMidNy = 0;   // normalised midpoint at the previous motion event
+		float gestureMaxDrift = 0;    // largest |distance / start distance - 1| seen (tap detection)
+		float gestureMaxMidMove = 0;  // largest midpoint displacement from the start (window points; tap detection)
+		Uint32 lastTwoFingerTapTime = 0; // for two-finger double tap (view reset)
 		bool autoZoom = false;  // the touch layer switched the zoom window on
 		bool pencilBrushActive = false; // a Pencil stroke is pressure-sizing the brush
 		ui::Point pencilBaseBrush{ 0, 0 };    // the user's brush size, restored when the stroke ends
@@ -698,6 +1013,32 @@ namespace
 		return int(std::sqrt(float(dx * dx + dy * dy)));
 	}
 
+	// Distance between the two gesture fingers in window points
+	// (normalised positions scaled by the window size): the space the
+	// pinch ratio and the tap thresholds are judged in, undistorted
+	// by the game's non-uniform display stretch.
+	float TouchFingerDistancePoints()
+	{
+		auto &a = touchState.fingers[0];
+		auto &b = touchState.fingers[1];
+		int winW = 0, winH = 0;
+		SDL_GetWindowSize(sdl_window, &winW, &winH);
+		float dx = (a.nx - b.nx) * float(winW);
+		float dy = (a.ny - b.ny) * float(winH);
+		return std::sqrt(dx * dx + dy * dy);
+	}
+
+	// A normalised midpoint's displacement from the gesture's start
+	// midpoint, in window points.
+	float TouchMidpointMovePoints(float midNx, float midNy)
+	{
+		int winW = 0, winH = 0;
+		SDL_GetWindowSize(sdl_window, &winW, &winH);
+		float dx = (midNx - touchState.gestureStartMidNx) * float(winW);
+		float dy = (midNy - touchState.gestureStartMidNy) * float(winH);
+		return std::sqrt(dx * dx + dy * dy);
+	}
+
 	void TouchFingerDown(const SDL_TouchFingerEvent &tf)
 	{
 		int x, y;
@@ -718,6 +1059,8 @@ namespace
 			f.active = true;
 			f.startX = f.x = x;
 			f.startY = f.y = y;
+			f.nx = tf.x;
+			f.ny = tf.y;
 			f.downTime = SDL_GetTicks();
 			TouchNotePressure(f, tf.pressure);
 			touchState.fingerCount = 1;
@@ -734,6 +1077,8 @@ namespace
 			f1.consumed = true;
 			f1.startX = f1.x = x;
 			f1.startY = f1.y = y;
+			f1.nx = tf.x;
+			f1.ny = tf.y;
 			f1.downTime = SDL_GetTicks();
 			TouchNotePressure(f1, tf.pressure);
 			touchState.fingerCount = 2;
@@ -744,6 +1089,19 @@ namespace
 			touchState.gestureMidY = (f0.y + f1.y) / 2;
 			touchState.pinchRemainder = 0;
 			touchState.dragRemainder = 0;
+			// A gesture that starts in the simulation area drives the
+			// view (pinch zooms, drag pans); one that starts outside
+			// it (the tool strip, the menus) keeps the wheel behaviour
+			// it had before the view could zoom.
+			int midX = (f0.startX + f1.startX) / 2;
+			int midY = (f0.startY + f1.startY) / 2;
+			touchState.gestureZoom = midX >= 0 && midX < XRES && midY >= 0 && midY < YRES;
+			touchState.gestureStartDist = touchState.gestureLastDistF = TouchFingerDistancePoints();
+			touchState.gestureStartMidNx = touchState.gestureLastMidNx = (f0.nx + f1.nx) / 2.0f;
+			touchState.gestureStartMidNy = touchState.gestureLastMidNy = (f0.ny + f1.ny) / 2.0f;
+			touchState.gestureMaxDrift = 0.0f;
+			touchState.gestureMaxMidMove = 0.0f;
+			touchViewGestureActive = true;
 		}
 		// third and further fingers are ignored
 	}
@@ -767,11 +1125,52 @@ namespace
 		}
 		finger->x = x;
 		finger->y = y;
+		finger->nx = tf.x;
+		finger->ny = tf.y;
 		TouchNotePressure(*finger, tf.pressure);
 		if (touchState.gesture)
 		{
 			auto &f0 = touchState.fingers[0];
 			auto &f1 = touchState.fingers[1];
+			if (touchState.gestureZoom)
+			{
+				// View gesture: spread/pinch zooms about the midpoint
+				// (the game point under it stays under it), and the
+				// midpoint's own movement pans. Nothing is forwarded
+				// to the engine; whether this was really a zoom/pan
+				// or just a fat two-finger tap is decided by how far
+				// things moved, in TouchFingerUp.
+				float midNx = (f0.nx + f1.nx) / 2.0f;
+				float midNy = (f0.ny + f1.ny) / 2.0f;
+				float dist = TouchFingerDistancePoints();
+				if (touchState.gestureLastDistF > 0.0f && dist > 0.0f)
+				{
+					TouchViewZoomAt(touchViewZoom * dist / touchState.gestureLastDistF, midNx, midNy);
+				}
+				TouchViewPanBy(midNx - touchState.gestureLastMidNx, midNy - touchState.gestureLastMidNy);
+				if (touchState.gestureStartDist > 0.0f)
+				{
+					float drift = std::fabs(dist / touchState.gestureStartDist - 1.0f);
+					if (drift > touchState.gestureMaxDrift)
+					{
+						touchState.gestureMaxDrift = drift;
+					}
+				}
+				float midMove = TouchMidpointMovePoints(midNx, midNy);
+				if (midMove > touchState.gestureMaxMidMove)
+				{
+					touchState.gestureMaxMidMove = midMove;
+				}
+				if (touchState.gestureMaxDrift > touchGestureTapDrift ||
+				    touchState.gestureMaxMidMove > touchGestureTapMidMove)
+				{
+					touchState.gestureMoved = true;
+				}
+				touchState.gestureLastDistF = dist;
+				touchState.gestureLastMidNx = midNx;
+				touchState.gestureLastMidNy = midNy;
+				return;
+			}
 			int midX = (f0.x + f1.x) / 2;
 			int midY = (f0.y + f1.y) / 2;
 			int dist = TouchFingerDistance();
@@ -862,15 +1261,35 @@ namespace
 		TouchToLogical(tf.x, tf.y, x, y);
 		if (touchState.gesture)
 		{
-			// first release ends the gesture; a quick, still two-finger
-			// press is a tap -> right click where the first finger landed
+			// First release ends the gesture. A quick, still two-finger
+			// press is a tap -> right click where the first finger
+			// landed — unless it is the second such tap in quick
+			// succession, which is a double tap and resets the view
+			// instead (and does not right-click). A gesture that
+			// zoomed or panned is neither, and breaks any tap pairing.
 			if (!touchState.gestureMoved && SDL_GetTicks() - touchState.gestureStartTime < touchTapMaxMs)
 			{
-				auto &f0 = touchState.fingers[0];
-				TouchMouseDown(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
-				TouchMouseUp(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
+				Uint32 now = SDL_GetTicks();
+				if (now - touchState.lastTwoFingerTapTime < touchDoubleTapMs)
+				{
+					TouchViewReset();
+					touchState.lastTwoFingerTapTime = 0;
+				}
+				else
+				{
+					auto &f0 = touchState.fingers[0];
+					TouchMouseDown(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
+					TouchMouseUp(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
+					touchState.lastTwoFingerTapTime = now;
+				}
+			}
+			else if (touchState.gestureMoved)
+			{
+				touchState.lastTwoFingerTapTime = 0;
 			}
 			touchState.gesture = false;
+			touchViewGestureActive = false;
+			touchCheckPending = true; // verify the settled view state
 			// Whichever finger is still down stays consumed until it is
 			// released; compact it into slot 0 so the single-finger logic
 			// below (and TouchUpdate) only ever has to look there.

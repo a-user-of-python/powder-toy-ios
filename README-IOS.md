@@ -35,7 +35,10 @@ could not be tapped at all. Fixed in v100.1.3 — see CHANGES.md.) In
 portrait the image keeps its shape with bars above and below instead
 (stretching a landscape game into a portrait screen would distort it
 beyond recognition); the game remains fully usable, and input follows
-the letterboxed picture there too.
+the letterboxed picture there too. The pinch zoom (see *Touch
+controls*) is a camera over this same transform in both orientations —
+the renderer state is extended with the zoom and pan, never replaced
+by a second mapping — so input stays exact at every zoom level.
 
 ## Touch controls
 
@@ -50,8 +53,22 @@ onto it as follows:
 | Drag sideways on the bottom tool strip | Scrolls the strip; does not select a tool on release |
 | Long press (hold ~½ s; small wobbles are fine) | Picks/samples the element under your finger — it becomes your selected element, as on desktop with a middle click (watch the selected element in the bottom bar change) |
 | Two-finger tap | Right click (draws with the secondary element — the eraser by default) |
-| Pinch / spread two fingers | Changes brush size (mouse wheel); resizes the zoom window while it is up |
-| Drag with two fingers | Scrolls the panel under your fingers |
+| Two-finger double tap | Resets the view to full size (undoes any pinch zoom and pan) |
+| Pinch / spread two fingers in the simulation area | Zooms the view in/out (1×–8×), centred on the pinch midpoint — the cells under your fingers stay under your fingers |
+| Drag with two fingers in the simulation area | Pans the zoomed view |
+| Pinch / drag with two fingers outside the simulation area | Mouse wheel: scrolls the panel or menu under your fingers |
+
+**Zooming the view.** Pinching in the simulation area zooms the whole
+view — simulation, tool strip and all — from 1× to 8×, so individual
+cells can be made big enough to edit precisely. Drag with two fingers
+to pan while zoomed; double-tap with two fingers to return to the full
+view. Zooming is purely a view change: the simulation grid, saves and
+element behaviour are unaffected, and drawing (finger or Pencil) lands
+on the exact cell shown under the tip at any zoom level — the zoom is a
+camera over the same display/input transform described above, not a
+separate mapping. Note that the pinch **no longer changes the brush
+size** (it did before port v100.1.4); brush size is set in the game's
+own brush menu, or by the optional Pencil pressure setting below.
 
 While you draw, the game's zoom window (magnifier) appears and follows
 your finger so you can see the cells you are placing; it hides again when

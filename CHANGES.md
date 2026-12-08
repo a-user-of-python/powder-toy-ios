@@ -286,3 +286,52 @@ Changed in `src/PowderToySDL.cpp` (all inside `#ifdef TPT_IOS`):
   ≈ 0–6 px against 15–30 px targets) survived. Finger taps use the
   same conversion and were displaced identically; the shared-transform
   fix above covers both. No palette code changed.
+
+## Port v100.1.4 — pinch zoom of the view
+
+Changed in `src/PowderToySDL.cpp` (all inside `#ifdef TPT_IOS`):
+
+- **Pinch zoom and pan of the view (new feature).** A pinch that
+  starts in the simulation area now zooms the whole view from 1× to
+  8×, centred on the pinch midpoint — the game point under the
+  fingers stays under the fingers as the zoom changes — and a
+  two-finger drag pans while zoomed. A two-finger double tap resets
+  the view to full size; a plain two-finger tap still right-clicks
+  (the double tap is recognised by timing: a second tap within
+  400 ms resets instead of right-clicking, and a pinch or pan breaks
+  the pairing). Whether a two-finger press counts as a tap is decided
+  by movement, as elsewhere in the touch layer: it stays a tap while
+  the pinch distance changes by at most 5% and the midpoint moves at
+  most 14 window points. A pinch or two-finger drag that starts
+  *outside* the simulation area keeps the previous behaviour (mouse
+  wheel at the midpoint, for scrolling panels and menus) and does not
+  move the view.
+- **Gesture supersede: the pinch no longer resizes the brush.** That
+  was the pre-v100.1.4 behaviour; brush size is now set only through
+  the game's own brush menu/UI (and the optional Pencil pressure
+  setting). The zoom window's wheel resizing is likewise no longer
+  driven by the pinch.
+- **One transform, extended — not a second one.** The zoom is folded
+  into the same renderer state that v100.1.3 made the single
+  display/input transform: the zoom-1 (base) state for the current
+  output is captured from SDL's own state (scale read directly, the
+  origin from `SDL_RenderLogicalToWindow`), and the zoomed state is
+  installed as scale = base scale × zoom with a viewport of origin
+  base origin − pan × scale and size game size × scale, so a game
+  point is presented at baseOrigin + (point − pan) × scale and
+  `TouchToLogical`, SDL's mouse conversion and `SetTextInputRect`
+  invert that exact mapping at every zoom level and pan offset, for
+  finger and Pencil alike. The pan is quantised to whole game pixels
+  when installed (the granularity of a pixel game) and clamped so
+  the visible region stays over the game (centred on it while the
+  region is larger than the game, as in the letterboxed orientation
+  at low zoom). The v100.1.3 self-check now probes the corners,
+  centre and edge midpoints of the *visible region* and runs when
+  the view settles after a zoom/pan gesture or a reset, as well as
+  on output geometry changes: through the float conversion the
+  probes must map back to themselves within 1 game px (through
+  `TouchToLogical`'s integer event path, within 2 px, as before).
+- **View layer only.** The simulation grid, element behaviour and
+  saves are untouched by this change; the zoom state is not saved
+  anywhere. In portrait the zoom applies over the letterboxed base
+  exactly as in landscape.

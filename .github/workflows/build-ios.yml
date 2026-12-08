@@ -36,7 +36,9 @@ jobs:
           key: ios-deps-${{ hashFiles('ios/build-deps.sh') }}
 
       - name: Report dependency cache result
-        run: echo "dependency cache hit: '${{ steps.cache-deps.outputs.cache-hit }}' (build-deps.sh skips any library already present in the restored prefix; the game itself is always compiled and packaged in full)"
+        run: |
+          echo "dependency cache hit: '${{ steps.cache-deps.outputs.cache-hit }}'"
+          echo "build-deps.sh skips any library already present in the restored prefix; the game itself is always compiled and packaged in full"
 
       - name: Build dependencies for iOS
         run: bash ios/build-deps.sh "$PWD/.ios-deps"

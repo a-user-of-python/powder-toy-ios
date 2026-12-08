@@ -22,12 +22,20 @@ SideStore-style tooling):
 
 The game fills the entire iPad screen in landscape: the game's fixed
 612×384 image is stretched to the full display (about a 1.11× vertical
-stretch on an 11″ iPad), so there are no black borders. Touch input is
-unaffected — it is converted in the game's own coordinate space, so taps
-land exactly where things are drawn. In portrait the image keeps its
-shape with bars above and below instead (stretching a landscape game
-into a portrait screen would distort it beyond recognition); the game
-remains fully usable.
+stretch on an 11″ iPad), so there are no black borders. Display and
+touch share a single transform: the renderer state that presents the
+stretched image stays in place between frames, and every touch, Pencil
+and mouse position is converted back through that same state, so taps
+land exactly where things are drawn — including at the very top and
+bottom edges of the screen. (Port v100.1.1 and v100.1.2 stretched only
+the picture and kept converting input through the old letterbox
+geometry; placement drifted further from the fingertip or Pencil tip
+the further it got from the screen centre, and the bottom tool strip
+could not be tapped at all. Fixed in v100.1.3 — see CHANGES.md.) In
+portrait the image keeps its shape with bars above and below instead
+(stretching a landscape game into a portrait screen would distort it
+beyond recognition); the game remains fully usable, and input follows
+the letterboxed picture there too.
 
 ## Touch controls
 

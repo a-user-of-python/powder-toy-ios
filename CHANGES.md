@@ -236,3 +236,53 @@ Changed in `src/PowderToySDL.cpp` (all inside `#ifdef TPT_IOS`):
   tool acts on the mouse-down (it makes the sampled element the active
   one, visible in the bottom bar's selected-element slot), and nothing
   on the up undoes it.
+
+## Port v100.1.3 — fixes from the third device test
+
+Changed in `src/PowderToySDL.cpp` (all inside `#ifdef TPT_IOS`):
+
+- **Display and input now share one transform — and a correction.**
+  The v100.1.1 entry above says the full-screen stretch left touch
+  conversion unaffected because the logical size was restored before
+  `blit()` returned. **That claim was wrong, and this entry supersedes
+  it.** Restoring the letterbox logical size is precisely what broke
+  the mapping: the picture was presented stretched over the full
+  display, but every pointer conversion kept describing the
+  letterboxed image. The vertical error was zero at the screen centre
+  and grew toward the edges — about 20 logical px at the top and
+  bottom edges on an 11″ iPad — so drawing with the Pencil drifted
+  further from the tip the further it moved from the centre. The
+  renderer state (viewport + scale) is now the single transform for
+  presentation and for every conversion: in landscape, `blit()`
+  installs a full-output viewport with a non-uniform scale of
+  (outW/612, outH/384) and *leaves it installed* after presenting, so
+  `TouchToLogical`'s `SDL_RenderWindowToLogical`, SDL's own mouse-event
+  conversion (for a paired mouse/trackpad; touch generates no mouse
+  events in this port) and `SetTextInputRect`'s
+  `SDL_RenderLogicalToWindow` all invert the same mapping the picture
+  was drawn with. Portrait still uses the letterbox state for display
+  and input alike. A self-check runs once per output geometry (and
+  logs to stderr): for the game corners, centre and edge midpoints it
+  verifies that each point's window position is the same fraction of
+  the window as the point is of the game, and that the touch entry
+  point maps that position back to the point itself. Run against the
+  v100.1.1 state, that check fails; against this build it passes.
+- **The element palette is tappable again — same root cause.** The
+  third device test found Pencil taps working on menus and dialog
+  buttons but never selecting an element in the bottom tool strip.
+  Auditing the palette's click path showed no palette-specific fault:
+  the strip's `ToolButton`s are plain `Window` children and receive
+  the same synthesised down/up sequence, through the same
+  `Window::DoMouseDown`/`DoMouseUp` machinery, as the buttons that
+  worked; the one `ScrollPanel` element grid (the element search
+  dialog) was audited too — its pan only disarms child buttons when
+  mouse-move events arrive during a press, which a tap never sends,
+  and the panel is screen-centred, where the mapping error was ~0.
+  The strip's distinguishing feature is its position: at logical
+  y 353–371 of 384 it sits where the letterbox/stretch divergence
+  peaked, about +18 logical px — the full height of its 18 px
+  buttons — so every tap landed below the strip, on empty bar space
+  or unrelated bottom-bar buttons, while mid-screen targets (error
+  ≈ 0–6 px against 15–30 px targets) survived. Finger taps use the
+  same conversion and were displaced identically; the shared-transform
+  fix above covers both. No palette code changed.

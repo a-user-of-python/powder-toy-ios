@@ -10,6 +10,7 @@
 #include "common/clipboard/Clipboard.h"
 #include "FrameSchedule.h"
 #include <cmath> // [port]
+#include <cstdlib> // [port] for std::abs in the transform self-check
 #include <iostream>
 
 int desktopWidth = 1280;
@@ -107,33 +108,167 @@ static void CalculateMousePosition(int *x, int *y)
 		*y = (globalMy - windowY) / currentFrameOps.scale;
 }
 
+#ifdef TPT_IOS
+// [port] One display/input transform for the whole port.
+//
+// The renderer state (viewport + scale) is the single transform shared
+// by presentation and by every pointer conversion there is:
+//   - blit() presents the game texture through it;
+//   - TouchToLogical (below) converts touch positions with
+//     SDL_RenderWindowToLogical, which inverts the current state;
+//   - SDL's renderer event watch converts mouse events (a paired
+//     mouse/trackpad — touch itself never generates them, both
+//     touch/mouse emulation hints are off) with the same state;
+//   - SetTextInputRect converts with SDL_RenderLogicalToWindow.
+//
+// In landscape, when the display aspect differs from the game's
+// 612x384, the transform stretches the game over the full output: no
+// logical size, a full-output viewport and a non-uniform scale of
+// (outW/612, outH/384) (about a 1.11x vertical stretch on an 11"
+// iPad). blit() installs it through TouchApplyDisplayTransform and
+// deliberately LEAVES it installed after presenting, so the input
+// conversions that happen before the next frame use the same mapping
+// the last frame was displayed with. In portrait (or on a display
+// whose aspect matches the game's) the standard logical-size
+// letterbox state is installed instead, again for display and input
+// alike; a landscape game in a portrait screen would need a ~2.3x
+// vertical stretch to fill it.
+//
+// Port v100.1.1 stretched only for the duration of blit() and
+// restored the letterbox logical size before returning, so input kept
+// converting through the letterbox while the picture was stretched.
+// The error was zero at the vertical centre and grew toward the top
+// and bottom edges — about 20 logical px at the edges on an 11" iPad,
+// more than the full height of the bottom tool strip, which is why
+// the element palette could not be tapped at all while mid-screen
+// menus still worked (third device verdict). See CHANGES.md.
+
+// Convert a normalised touch position (0..1 across the window) to
+// game coordinates, through the renderer's current transform state.
+static void TouchToLogical(float nx, float ny, int &lx, int &ly)
+{
+	int ww = 0, wh = 0;
+	SDL_GetWindowSize(sdl_window, &ww, &wh);
+	float fx = 0, fy = 0;
+	SDL_RenderWindowToLogical(sdl_renderer, int(nx * float(ww)), int(ny * float(wh)), &fx, &fy);
+	lx = int(fx);
+	ly = int(fy);
+}
+
+static bool TouchStretchActive(int outW, int outH)
+{
+	return outW > 0 && outW >= outH && outW * WINDOWH != outH * WINDOWW;
+}
+
+// [port] Proof, run once per output geometry and printed to stderr
+// (visible in the device console log), that the input transform is
+// the display transform. For probe points at the game corners, the
+// centre and the edge midpoints:
+//   - coverage, in stretch mode: the point's window position must be
+//     the same fraction of the window as the point is of the game —
+//     the property the v100.1.1 build violated, because its input
+//     conversion still described a letterboxed image inside the
+//     stretched display;
+//   - agreement: TouchToLogical must map that window position back
+//     to the probe point itself.
+static void TouchCheckTransform(bool stretch, int outW, int outH)
+{
+	int winW = 0, winH = 0;
+	SDL_GetWindowSize(sdl_window, &winW, &winH);
+	if (winW <= 0 || winH <= 0)
+	{
+		return;
+	}
+	static const int probes[][2] = {
+		{ 0, 0 }, { WINDOWW - 1, 0 }, { 0, WINDOWH - 1 }, { WINDOWW - 1, WINDOWH - 1 },
+		{ WINDOWW / 2, WINDOWH / 2 },
+		{ WINDOWW / 2, 0 }, { WINDOWW / 2, WINDOWH - 1 },
+		{ 0, WINDOWH / 2 }, { WINDOWW - 1, WINDOWH / 2 },
+	};
+	bool ok = true;
+	for (auto &probe : probes)
+	{
+		int wx = 0, wy = 0;
+		SDL_RenderLogicalToWindow(sdl_renderer, float(probe[0]), float(probe[1]), &wx, &wy);
+		if (stretch)
+		{
+			int expectX = int(float(probe[0]) / float(WINDOWW) * float(winW));
+			int expectY = int(float(probe[1]) / float(WINDOWH) * float(winH));
+			if (std::abs(wx - expectX) > 2 || std::abs(wy - expectY) > 2)
+			{
+				ok = false;
+			}
+		}
+		int lx = 0, ly = 0;
+		TouchToLogical(float(wx) / float(winW), float(wy) / float(winH), lx, ly);
+		if (std::abs(lx - probe[0]) > 2 || std::abs(ly - probe[1]) > 2)
+		{
+			ok = false;
+		}
+	}
+	fprintf(stderr, "[port] touch transform self-check (%s, output %dx%d): %s\n",
+	        stretch ? "full-screen stretch" : "letterbox", outW, outH,
+	        ok ? "PASS" : "FAIL");
+}
+
+// Install the display transform for the current output size if it is
+// not already in place, and return whether the stretch is active.
+// Called from blit() every frame; querying the live renderer state
+// (rather than remembering what was set) makes it self-healing after
+// SDLSetScreen recreates the renderer, which resets the state to the
+// letterbox logical size.
+static bool TouchApplyDisplayTransform()
+{
+	int outW = 0, outH = 0;
+	SDL_GetRendererOutputSize(sdl_renderer, &outW, &outH);
+	bool stretch = TouchStretchActive(outW, outH);
+	int logicalW = 0, logicalH = 0;
+	SDL_RenderGetLogicalSize(sdl_renderer, &logicalW, &logicalH);
+	float scaleX = 1.f, scaleY = 1.f;
+	SDL_RenderGetScale(sdl_renderer, &scaleX, &scaleY);
+	if (stretch)
+	{
+		float wantX = float(outW) / float(WINDOWW);
+		float wantY = float(outH) / float(WINDOWH);
+		if (logicalW != 0 || logicalH != 0 || scaleX != wantX || scaleY != wantY)
+		{
+			SDL_RenderSetLogicalSize(sdl_renderer, 0, 0);
+			SDL_RenderSetScale(sdl_renderer, wantX, wantY);
+		}
+	}
+	else if (logicalW != WINDOWW || logicalH != WINDOWH)
+	{
+		SDL_RenderSetLogicalSize(sdl_renderer, WINDOWW, WINDOWH);
+	}
+	static int checkedOutW = -1, checkedOutH = -1;
+	static bool checkedStretch = false;
+	if (outW != checkedOutW || outH != checkedOutH || stretch != checkedStretch)
+	{
+		checkedOutW = outW;
+		checkedOutH = outH;
+		checkedStretch = stretch;
+		TouchCheckTransform(stretch, outW, outH);
+	}
+	return stretch;
+}
+#endif // TPT_IOS
+
 void blit(pixel *vid)
 {
 	SDL_UpdateTexture(sdl_texture, nullptr, vid, WINDOWW * sizeof (Uint32));
 #ifdef TPT_IOS
-	// [port] Fill the whole iPad screen. The renderer's logical size is
-	// the game's fixed 612x384, whose aspect is wider than the iPad's
-	// display (e.g. 2360x1640), so SDL letterboxes the game image and
-	// leaves black bars. In landscape, present the texture stretched
-	// over the full renderer output instead (about a 1.11x vertical
-	// stretch on an 11" iPad). The logical size is restored before
-	// returning, so every coordinate conversion (touch, text input
-	// rects) keeps happening in the game's own 612x384 space; only the
-	// final image is stretched. In portrait the letterbox stays: a
-	// landscape game stretched into a portrait screen would need a
-	// ~2.3x vertical stretch. See CHANGES.md.
+	// [port] Present through the shared display/input transform (see
+	// TouchApplyDisplayTransform above). In stretch mode the renderer
+	// state already describes the full-output stretch, so a plain
+	// full-target copy fills the screen, and the state is left in
+	// place afterwards for input conversion. In letterbox mode the
+	// upstream path below runs, with the letterbox state installed.
+	if (TouchApplyDisplayTransform())
 	{
-		int outW = 0, outH = 0;
-		SDL_GetRendererOutputSize(sdl_renderer, &outW, &outH);
-		if (outW > 0 && outW >= outH && outW * WINDOWH != outH * WINDOWW)
-		{
-			SDL_RenderSetLogicalSize(sdl_renderer, 0, 0);
-			SDL_RenderClear(sdl_renderer);
-			SDL_RenderCopy(sdl_renderer, sdl_texture, nullptr, nullptr);
-			SDL_RenderPresent(sdl_renderer);
-			SDL_RenderSetLogicalSize(sdl_renderer, WINDOWW, WINDOWH);
-			return;
-		}
+		SDL_RenderClear(sdl_renderer);
+		SDL_RenderCopy(sdl_renderer, sdl_texture, nullptr, nullptr);
+		SDL_RenderPresent(sdl_renderer);
+		return;
 	}
 #endif
 	// need to clear the renderer if there are black edges (fullscreen, or resizable window)
@@ -335,6 +470,12 @@ void SDLSetScreen()
 // SDL_MOUSE* cases in EventProcess make, so the entire interface below this
 // layer is unchanged upstream code:
 //
+// All positions go through TouchToLogical, which converts with the
+// renderer's current transform state — the same state blit() presents
+// through, including the full-screen landscape stretch. Display and
+// input share one transform by construction; see the block above
+// blit() for the details and for the v100.1.1 mismatch this replaced.
+//
 //   tap              -> left click
 //   drag             -> left-button drag (draws in the simulation, drags
 //                       scroll panels via the upstream TouchUI panning,
@@ -409,15 +550,8 @@ namespace
 	};
 	TouchState touchState;
 
-	void TouchToLogical(float nx, float ny, int &lx, int &ly)
-	{
-		int ww = 0, wh = 0;
-		SDL_GetWindowSize(sdl_window, &ww, &wh);
-		float fx = 0, fy = 0;
-		SDL_RenderWindowToLogical(sdl_renderer, int(nx * float(ww)), int(ny * float(wh)), &fx, &fy);
-		lx = int(fx);
-		ly = int(fy);
-	}
+	// TouchToLogical is defined above blit(), next to the shared
+	// display/input transform it converts through.
 
 	void TouchMouseDown(int x, int y, unsigned button)
 	{

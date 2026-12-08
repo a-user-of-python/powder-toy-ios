@@ -446,7 +446,7 @@ namespace
 		auto cam = model->GetWorldOrigin();
 		auto w1 = Vec2<int>{ p1.X, p1.Y } + cam;
 		auto w2 = Vec2<int>{ p2.X, p2.Y } + cam;
-		return { std::min(w1.X, w2.X), std::min(w1.Y, w2.Y) } - expand;
+		return Vec2<int>{ std::min(w1.X, w2.X), std::min(w1.Y, w2.Y) } - expand;
 	}
 
 	Vec2<int> StrokeMax(GameModel *model, ui::Point p1, ui::Point p2, Vec2<int> expand)
@@ -454,7 +454,7 @@ namespace
 		auto cam = model->GetWorldOrigin();
 		auto w1 = Vec2<int>{ p1.X, p1.Y } + cam;
 		auto w2 = Vec2<int>{ p2.X, p2.Y } + cam;
-		return { std::max(w1.X, w2.X), std::max(w1.Y, w2.Y) } + expand;
+		return Vec2<int>{ std::max(w1.X, w2.X), std::max(w1.Y, w2.Y) } + expand;
 	}
 }
 

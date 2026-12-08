@@ -2197,7 +2197,7 @@ void GameView::RenderSimulation(const RenderableSimulation &sim, bool handleEven
 				}
 				// Intersect the chunk's frame rect with the window.
 				auto chunkFramePos = ChunkWorld::ChunkOrigin(cx, cy) - cam;
-				auto srcRect = RectSized(chunkFramePos, { XRES, YRES }) & RectSized({ 0, 0 }, { XRES, YRES });
+				auto srcRect = RectSized(chunkFramePos, Vec2<int>{ XRES, YRES }) & RectSized(Vec2<int>{ 0, 0 }, Vec2<int>{ XRES, YRES });
 				if (srcRect.size.X > 0 && srcRect.size.Y > 0)
 				{
 					auto chunkLocal = srcRect.pos - chunkFramePos;
@@ -2210,7 +2210,7 @@ void GameView::RenderSimulation(const RenderableSimulation &sim, bool handleEven
 				}
 			}
 		}
-		ren->BlitFrom(worldComposite, RectSized({ 0, 0 }, { XRES, YRES }), { 0, 0 });
+		ren->BlitFrom(worldComposite, RectSized(Vec2<int>{ 0, 0 }, Vec2<int>{ XRES, YRES }), Vec2<int>{ 0, 0 });
 		ren->sim = nullptr;
 		return;
 	}

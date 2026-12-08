@@ -31,13 +31,17 @@ between chunks.
   therefore ±2.1 billion cells on each axis — about ±3.5 million chunks.
   "Infinite" means: no edge exists anywhere a player can reach; the
   coordinate limit is documented here rather than hidden.
-- **Chunk key** = (cx, cy), where cx = floor_div(wx, 612),
-  cy = floor_div(wy, 384) (floor division, so negative coordinates key
-  correctly). Local cell = (wx − 612·cx, wy − 384·cy) ∈ [0,612)×[0,384).
-  Keys are packed into one int64 for the unordered_map.
-- **Chunk size** = exactly one classic screen, 612×384. Reasons: one chunk is
+- **Chunk key** = (cx, cy), where cx = floor_div(wx, 604),
+  cy = floor_div(wy, 376) (floor division, so negative coordinates key
+  correctly). Local cell = (wx − 604·cx + 4, wy − 376·cy + 4) ∈
+  [4,608)×[4,380) — always an *interior* cell (see §12 item 7 for the
+  v100.2.1 change from the original full-screen pitch). The single
+  conversion is `ChunkWorld::LocalOf` / `WorldOf`. Keys are packed
+  into one int64 for the unordered_map.
+- **Chunk size** = exactly one classic screen, 612×384, of which the
+  interior 604×376 cells are world cells. Reasons: one chunk is
   one `Simulation` with zero engine changes; chunk borders fall exactly on
-  air-cell borders (612 = 153·4, 384 = 96·4), so the air grids of two
+  air-cell borders (604 = 151·4, 376 = 94·4), so the air grids of two
   neighbouring chunks meet cell-to-cell with no resampling; the starting
   chunk *is* the classic world, which gives existing scenes and tests a
   home; and a chunk is the unit the existing `Simulation::Save` /
@@ -69,7 +73,9 @@ Transitions:
   Merely looking at empty space does not allocate.
 - **Residency set.** The chunks intersecting the camera window, plus their
   8-neighbourhood, are kept resident (the *active box*). At most
-  2×2 chunks intersect the window, so the active box is at most 4×4.
+  2×2 chunks intersect the window at the original full-screen pitch;
+  under the interior pitch (v100.2.1, §12 item 7) a misaligned window
+  can touch 3×3, so the box can reach 5×5 in rare alignments.
 - **Sleep.** A resident chunk leaves the active box → it becomes a sleep
   candidate. It actually sleeps when it has shown no activity (particle
   motion, temperature change, handover, edit) for 600 ticks, so a scene the
@@ -264,16 +270,20 @@ facade, which splits every stroke by chunk:
 ## 8. Rendering the visible window
 
 The camera window is the classic 612×384 sim area of the frame, positioned
-in the world by an integer offset (the camera). The v100.1.4 presentation
-transform (zoom/pan over the frame, one shared transform for display and
-input) is unchanged and sits on top of this: the frame is assembled from
-chunks first, then presented exactly as before.
+in the world by an integer offset (the camera). The frame is assembled
+from chunks first, then presented through the plain base transform; the
+sim view zoom (v100.2.1) is applied inside the assembly's final step,
+where the assembled sim area is sampled into the frame — the UI around
+it is never scaled (see §12 item 8).
 
-Assembly, per frame: for each chunk intersecting the window (at most
-2×2), the renderer renders that chunk's instance into its frame, and the
-intersection rectangle is copied into the output frame at its window
-offset. Signs, walls, particles, air displays — everything the renderer
-draws from a simulation — therefore appear for every visible chunk.
+Assembly, per frame: for each chunk intersecting the window (up to
+3×3 under the interior pitch), the renderer renders that chunk's
+instance into its frame, and the intersection of the chunk's
+*interior* rectangle with the window is copied into the output frame
+at its window offset — chunks butt directly against each other, with
+no frame cells anywhere in the picture (§12 item 7). Signs, walls,
+particles, air displays — everything the renderer draws from a
+simulation — therefore appear for every visible chunk.
 Renderer accumulation state (fire glow, persistent display modes,
 gravitational lensing) is shared across the per-chunk passes, so those
 display modes are approximate across seams; the plain display modes are
@@ -341,7 +351,14 @@ plus the world code, run on a Linux CI job and locally) checks:
    to an empty one keeps every pressure value in both chunks finite
    and bounded;
 6. origin regression: in a lone origin chunk, sand falls and its count
-   is conserved.
+   is conserved;
+7. (v100.2.1) interior tiling: the world → local conversion maps every
+   probed world cell to an interior cell, round-trips exactly, and
+   keeps world adjacency as local adjacency across seams (no gap, no
+   overlap) — the property that rules out black bands in the
+   composited picture; and content created at the two world cells
+   facing each other across a seam lands in the facing interior
+   columns and is conserved while ticking.
 
 The iOS CI job remains the compile gate for the whole game, integration
 code included.
@@ -365,7 +382,8 @@ Recorded during implementation (port v100.2.0):
    column CELL (§5.2).
 3. **Looking allocates.** §3 said merely looking at empty space does
    not allocate; the shipped `SetActiveBox` allocates empty chunks for
-   the camera window itself (at most 2×2) so the composited view is
+   the camera window itself (at most 2×2 at the original pitch; up to
+   3×3 under the interior pitch, §12 item 7) so the composited view is
    always complete. Absent *neighbour* chunks still stay absent until
    written to, and empty window chunks are dropped again once idle and
    out of the box.
@@ -380,3 +398,44 @@ Recorded during implementation (port v100.2.0):
    `BeforeSimDraw`) draw against the focus chunk; in a multi-chunk
    view their output can be overdrawn by the compositing of the other
    chunks. Lua simulation access remains focus-chunk (§7).
+
+Recorded for port v100.2.1 (fourth device test):
+
+7. **Chunks tile by their interior, not at the full classic pitch.**
+   As shipped in v100.2.0, §2 keyed chunks at 612×384 and §8
+   composited each chunk's full frame at that pitch. But the engine
+   keeps every frame cell dead (§5.1), so every seam displayed the
+   two chunks' frames side by side — a band of 8 permanently black
+   cells at every chunk boundary, exactly as the device test showed.
+   The pitch is now the interior size (604×376), the world → local
+   conversion (`ChunkWorld::LocalOf`) names interior cells only, and
+   compositing copies interior rectangles only, so the world reads
+   as one continuous surface. Everything that converts between world
+   and local (tool routing, sampling, stamp placement) goes through
+   the same conversion. Seam handovers needed no change — their
+   translations were already interior-consistent, and the test suite
+   now proves the tiling properties directly (interior-only mapping,
+   round-trip, adjacency with no gap or overlap across seams, seam
+   content conserved). Cross-seam air relaxation now pairs the
+   world-adjacent interior air columns (block columns 151 ↔ 1)
+   instead of the frame columns, which were the adjacent pair only
+   under the old pitch; heat already paired the living surfaces.
+   Consequences: the window can touch 3×3 chunks, so the active box
+   can reach 5×5 in rare alignments and the resident budget yields
+   to the box there; the origin-view single-sim fast path is gone
+   (even the origin window spans up to four chunks now); `TPTW`
+   saves are written as format version 2, with version 1 still
+   loading (chunk contents identical; the stored camera is
+   interpreted under the new tiling).
+8. **The view zoom moved from the presentation transform into the
+   frame assembly.** v100.1.4 implemented pinch zoom as a camera
+   over the SDL present transform (this note's §8 originally
+   described it as sitting on top of the assembly); on device that
+   scaled the whole screen — bottom bar, tool strip and menus along
+   with the sim. The view now lives in `GameModel` and is applied
+   where the assembled sim area is sampled into the frame
+   (`GameView::OnDraw`); pointer conversion is its exact inverse
+   inside the sim rect only (`GameModel::ViewToSimPoint` via
+   `GameController::PointTranslate`), UI points are never converted,
+   and the renderer state is back to the v100.1.3 base transform at
+   all times.

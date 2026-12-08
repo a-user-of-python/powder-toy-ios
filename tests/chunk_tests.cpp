@@ -196,18 +196,22 @@ static void TestHeatCrossesSeam()
 static void TestAirSeam()
 {
 	// Unit level: one relaxation pass moves pressure across the seam.
+	// The paired columns are the world-adjacent interior air columns
+	// (v100.2.1): the west chunk's last interior air column and the
+	// east chunk's first — under the interior tiling those are the
+	// two columns that actually face each other in the world.
 	ChunkWorld world;
 	world.Reset();
 	auto *west = world.FocusSim({ 0, 0 });
 	auto *east = world.WriteSim(1, 0);
 	for (int y = 0; y < YCELLS; y++)
 	{
-		west->pv[y][XCELLS - 1] = 100.0f;
-		east->pv[y][0] = 0.0f;
+		west->pv[y][XCELLS - 2] = 100.0f;
+		east->pv[y][1] = 0.0f;
 	}
 	world.DoAirAndHeatExchange();
-	CHECK(east->pv[YCELLS / 2][0] > 1.0f, "pressure relaxed across the seam");
-	CHECK(west->pv[YCELLS / 2][XCELLS - 1] < 99.0f, "high side gave up pressure");
+	CHECK(east->pv[YCELLS / 2][1] > 1.0f, "pressure relaxed across the seam");
+	CHECK(west->pv[YCELLS / 2][XCELLS - 2] < 99.0f, "high side gave up pressure");
 
 	// Integration level: a pressurised chunk next to an empty one, ticked
 	// 200 times, stays finite and bounded (the relaxation is a convex
@@ -255,6 +259,86 @@ static void TestOriginRegression()
 	CHECK(maxY > 100.0f, "sand fell in the lone origin chunk");
 }
 
+// [port v100.2.1] Interior tiling: the world -> sim-local conversion
+// is the contract the compositor, the tool routing and the sampler
+// all share. If it holds — every world cell names an interior cell,
+// the mapping round-trips, and horizontally/vertically adjacent
+// world cells map to adjacent locals with no gap and no overlap,
+// including across seams — then the composited picture cannot have
+// a black band at a seam: each world cell is drawn exactly once,
+// from the one chunk that owns it, and neighbouring world cells are
+// neighbouring pixels. (v100.2.0's full-pitch tiling failed the
+// interior half of this: world cells named the chunks' dead frame
+// cells, which composite as permanently black bands.)
+static void TestInteriorTiling()
+{
+	CHECK(ChunkWorld::ChunkW == XRES - 2 * CELL, "tiling pitch is the interior width");
+	CHECK(ChunkWorld::ChunkH == YRES - 2 * CELL, "tiling pitch is the interior height");
+	auto interior = [](Vec2<int> local) {
+		return local.X >= CELL && local.X < XRES - CELL && local.Y >= CELL && local.Y < YRES - CELL;
+	};
+	// Sweep: every x across several seam-adjacent rows, and every y
+	// across several seam-adjacent columns, including negative world
+	// coordinates. (The mapping is periodic with the pitch, so dense
+	// seam bands cover every case the tiling can produce.)
+	auto probe = [&](int wx, int wy) {
+		auto local = ChunkWorld::LocalOf(wx, wy);
+		CHECK(interior(local), "every world cell maps to an interior cell");
+		auto [cx, cy] = ChunkWorld::ChunkOf(wx, wy);
+		auto back = ChunkWorld::WorldOf(cx, cy, local.X, local.Y);
+		CHECK(back.X == wx && back.Y == wy, "world->local->world round-trips");
+		// Adjacency: the next world cell east is either the same
+		// chunk's next interior cell or the next chunk's first
+		// interior cell — never a jump, never a repeat.
+		auto eastLocal = ChunkWorld::LocalOf(wx + 1, wy);
+		auto [ecx, ecy] = ChunkWorld::ChunkOf(wx + 1, wy);
+		bool eastOk = (ecx == cx && ecy == cy && eastLocal.X == local.X + 1 && eastLocal.Y == local.Y) ||
+		              (ecx == cx + 1 && ecy == cy && eastLocal.X == CELL && eastLocal.Y == local.Y);
+		CHECK(eastOk, "eastward world adjacency is local adjacency (no gap, no overlap)");
+		auto southLocal = ChunkWorld::LocalOf(wx, wy + 1);
+		auto [scx, scy] = ChunkWorld::ChunkOf(wx, wy + 1);
+		bool southOk = (scx == cx && scy == cy && southLocal.X == local.X && southLocal.Y == local.Y + 1) ||
+		               (scx == cx && scy == cy + 1 && southLocal.X == local.X && southLocal.Y == CELL);
+		CHECK(southOk, "southward world adjacency is local adjacency (no gap, no overlap)");
+	};
+	const int rows[] = { -377, -376, -375, -1, 0, 1, 375, 376, 377, 751, 752, 753 };
+	for (int wy : rows)
+		for (int wx = -1300; wx < 1300; wx++)
+			probe(wx, wy);
+	const int cols[] = { -605, -604, -603, -1, 0, 1, 603, 604, 605, 1207, 1208, 1209 };
+	for (int wx : cols)
+		for (int wy = -800; wy < 800; wy++)
+			probe(wx, wy);
+}
+
+// [port v100.2.1] Content pressed against a seam from both sides:
+// particles created through the world conversion at the two world
+// cells that face each other across the x = ChunkW seam must land
+// in the two chunks' facing interior columns (the last interior
+// column of the west chunk, the first of the east chunk — the exact
+// columns the compositor draws side by side), and ticking must
+// conserve them.
+static void TestSeamContent()
+{
+	ChunkWorld world;
+	world.Reset();
+	world.FocusSim({ 0, 0 });
+	auto *west = world.WriteSim(0, 0);
+	auto *east = world.WriteSim(1, 0);
+	auto westCell = ChunkWorld::LocalOf(ChunkWorld::ChunkW - 1, 100);
+	auto eastCell = ChunkWorld::LocalOf(ChunkWorld::ChunkW, 100);
+	CHECK(westCell.X == XRES - CELL - 1 && westCell.Y == 100 + CELL, "west seam cell is the last interior column");
+	CHECK(eastCell.X == CELL && eastCell.Y == 100 + CELL, "east seam cell is the first interior column");
+	CHECK(west->create_part(-1, westCell.X, westCell.Y, PT_METL) >= 0, "create metal at the west seam cell");
+	CHECK(east->create_part(-1, eastCell.X, eastCell.Y, PT_METL) >= 0, "create metal at the east seam cell");
+	world.SetActiveBox({ 0, 0 });
+	int before = TotalParticles(world);
+	for (int t = 0; t < 30; t++)
+		world.TickAll();
+	CHECK(TotalParticles(world) == before, "seam content is conserved while ticking");
+	CHECK(CountType(west, PT_METL) + CountType(east, PT_METL) == 2, "both seam particles still live in the two chunks");
+}
+
 int main()
 {
 	auto simulationData = std::make_unique<SimulationData>();
@@ -265,6 +349,8 @@ int main()
 	TestHeatCrossesSeam();
 	TestAirSeam();
 	TestOriginRegression();
+	TestInteriorTiling();
+	TestSeamContent();
 
 	std::printf("chunk_tests: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

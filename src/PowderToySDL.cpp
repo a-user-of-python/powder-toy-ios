@@ -143,21 +143,28 @@ static void CalculateMousePosition(int *x, int *y)
 // the element palette could not be tapped at all while mid-screen
 // menus still worked (third device verdict). See CHANGES.md.
 //
-// Port v100.1.4 adds pinch zoom of the view. The zoom is a camera over
-// this same transform, never a second mapping: the view state is a
-// zoom factor and a pan (in game coordinates), and
-// TouchApplyDisplayTransform folds them into the same renderer state —
-// scale = base scale x zoom, viewport origin = base origin - pan x
-// scale, viewport size = the game size x scale — so presentation,
-// TouchToLogical, SDL's own mouse conversion and SetTextInputRect all
-// keep inverting exactly what is on screen, at any zoom and pan. The
-// base transform (the zoom-1 state for the current output) is
-// captured from SDL's own state rather than recomputed, so the zoomed
-// state cannot drift from the base it extends. Only the view changes:
-// the simulation grid, saves and element behaviour are untouched. The
-// self-check below probes the visible region (not just the full game
-// frame) and runs when the view settles after a zoom or pan, as well
-// as on output geometry changes.
+// Port v100.1.4 added pinch zoom of the view as a camera over this
+// same transform — and that was wrong (fourth device verdict,
+// v100.2.1): folding the zoom into the whole-screen present
+// transform scaled EVERYTHING, the bottom bar, the tool strip and
+// every menu along with the sim. The zoom now lives on the game
+// side, where the sim's pixels are blitted into the frame
+// (GameModel's view state; GameView::OnDraw samples through it;
+// GameController::PointTranslate converts pointer points through
+// its exact inverse, sim rect only), and this renderer state is
+// once again always exactly the v100.1.3 base transform: the UI
+// renders and hit-tests at its normal size at every zoom level,
+// and touch conversion here only ever describes the base frame.
+// The gesture layer below drives the game-side view through
+// GameController (ZoomViewAt / PanViewBy / ResetViewZoom). The base
+// transform is still captured from SDL's own state rather than
+// recomputed, because the gesture layer converts normalised finger
+// motion into frame pixels through the capture. The self-check
+// below probes the base mapping over the whole frame and, appended
+// to it, the game-side view mapping (GameModel::CheckViewTransform:
+// UI points identical at 1x and 8x, sim points round-tripping at
+// the visible region's corners and centre); it runs when a gesture
+// settles, as well as on output geometry changes.
 
 // Convert a normalised touch position (0..1 across the window) to
 // game coordinates, through the renderer's current transform state.
@@ -176,35 +183,24 @@ static bool TouchStretchActive(int outW, int outH)
 	return outW > 0 && outW >= outH && outW * WINDOWH != outH * WINDOWW;
 }
 
-// [port] The pinch-zoom view state (v100.1.4): a zoom factor and the
-// game-coordinate point the visible region is anchored at. The pan is
-// the game point that sits at the base transform's origin; the game
-// point under any output position is pan + (base-frame position) /
-// zoom, where the base frame measures an output position in game
-// units at zoom 1: (output px - base origin) / base scale.
-constexpr float touchViewZoomMax = 8.0f;
-static float touchViewZoom = 1.0f;
-static float touchViewPanX = 0.0f;
-static float touchViewPanY = 0.0f;
-
-// The base transform for the current output, captured from SDL's own
-// state (see TouchCaptureBase) so the zoomed state extends exactly
-// what SDL installed at zoom 1.
+// The base transform for the current output, captured from SDL's
+// own state (see TouchCaptureBase): the gesture layer converts
+// normalised finger positions and motion into frame coordinates
+// through it (TouchNormalisedToBase), which is the one place the
+// capture is still needed now that the view zoom is game-side
+// (v100.2.1). The base frame measures an output position in game
+// units: (output px - base origin) / base scale.
 static bool touchBaseValid = false;
 static bool touchBaseStretch = false;
 static int touchBaseOutW = 0, touchBaseOutH = 0;
-static float touchBaseScaleX = 1.0f, touchBaseScaleY = 1.0f;   // output px per game px at zoom 1
-static float touchBaseOriginX = 0.0f, touchBaseOriginY = 0.0f; // output px of game (0, 0) at zoom 1
+static float touchBaseScaleX = 1.0f, touchBaseScaleY = 1.0f;   // output px per game px
+static float touchBaseOriginX = 0.0f, touchBaseOriginY = 0.0f; // output px of game (0, 0)
 static SDL_Renderer *touchBaseRenderer = nullptr;
 
-// What TouchApplyDisplayTransform last installed, so unchanged state
-// is not re-issued every frame; and whether the viewport currently
-// holds a zoom state that the rest state must explicitly reset.
+// What TouchApplyDisplayTransform last installed, so output geometry
+// changes are noticed.
 static SDL_Renderer *touchAppliedRenderer = nullptr;
 static int touchAppliedOutW = -1, touchAppliedOutH = -1;
-static float touchAppliedZoom = -1.0f;
-static int touchAppliedPanX = 0, touchAppliedPanY = 0;
-static bool touchViewportCustomised = false;
 
 // The self-check runs when the view has settled: set on output
 // geometry changes and by the gesture layer when a zoom/pan gesture
@@ -212,41 +208,6 @@ static bool touchViewportCustomised = false;
 // gesture is active the flag is held off so a pinch does not spam it.
 static bool touchCheckPending = true;
 static bool touchViewGestureActive = false;
-
-// Keep the visible region over the game: on each axis, if the region
-// is at least as large as the game (low zoom in the letterboxed
-// orientation, where the bars are part of the region) it is centred
-// on the game, otherwise it is clamped inside it.
-static void TouchClampViewPan()
-{
-	if (!touchBaseValid)
-	{
-		touchViewPanX = 0.0f;
-		touchViewPanY = 0.0f;
-		return;
-	}
-	float z = touchViewZoom;
-	auto clampAxis = [z](float pan, float origin, float baseScale, int out, float game) {
-		float span = float(out) / (baseScale * z);
-		float off = origin / (baseScale * z);
-		float left = pan - off; // visible region's left edge, game coords
-		if (span >= game)
-		{
-			left = (game - span) / 2.0f;
-		}
-		else if (left < 0.0f)
-		{
-			left = 0.0f;
-		}
-		else if (left > game - span)
-		{
-			left = game - span;
-		}
-		return left + off;
-	};
-	touchViewPanX = clampAxis(touchViewPanX, touchBaseOriginX, touchBaseScaleX, touchBaseOutW, float(WINDOWW));
-	touchViewPanY = clampAxis(touchViewPanY, touchBaseOriginY, touchBaseScaleY, touchBaseOutH, float(WINDOWH));
-}
 
 // Convert a normalised touch position (0..1 across the window) to the
 // base frame: its position in game units at zoom 1.
@@ -262,59 +223,45 @@ static void TouchNormalisedToBase(float nx, float ny, float &u, float &v)
 	v = (ny * float(touchBaseOutH) - touchBaseOriginY) / touchBaseScaleY;
 }
 
-// Zoom about a normalised anchor position: the game point under the
+// Zoom about a normalised anchor position: the sim cell under the
 // anchor stays under the anchor. Used by the pinch gesture with the
-// pinch midpoint as the anchor.
+// pinch midpoint as the anchor. [port v100.2.1] The view itself is
+// game-side (GameModel); this only converts the anchor from
+// normalised touch coordinates to frame coordinates — through the
+// BASE mapping, the only mapping this file owns any more — and
+// forwards.
 static void TouchViewZoomAt(float newZoom, float anchorNx, float anchorNy)
+{
+	float u, v;
+	TouchNormalisedToBase(anchorNx, anchorNy, u, v);
+	GameController::Ref().ZoomViewAt(newZoom, { u, v });
+}
+
+// Pan by a normalised midpoint delta (a two-finger drag): the sim
+// content under the midpoint tracks the midpoint. The delta is
+// converted to frame pixels through the base capture and forwarded
+// to the game-side view, which applies its own zoom scaling.
+static void TouchViewPanBy(float dNx, float dNy)
 {
 	if (!touchBaseValid)
 	{
 		return;
 	}
-	float u, v;
-	TouchNormalisedToBase(anchorNx, anchorNy, u, v);
-	float gx = touchViewPanX + u / touchViewZoom;
-	float gy = touchViewPanY + v / touchViewZoom;
-	if (newZoom < 1.0f)
-	{
-		newZoom = 1.0f;
-	}
-	if (newZoom > touchViewZoomMax)
-	{
-		newZoom = touchViewZoomMax;
-	}
-	touchViewZoom = newZoom;
-	if (newZoom <= 1.0f)
-	{
-		touchViewPanX = 0.0f;
-		touchViewPanY = 0.0f;
-		return;
-	}
-	touchViewPanX = gx - u / newZoom;
-	touchViewPanY = gy - v / newZoom;
-	TouchClampViewPan();
-}
-
-// Pan by a normalised midpoint delta (a two-finger drag): the game
-// point under the midpoint tracks the midpoint.
-static void TouchViewPanBy(float dNx, float dNy)
-{
-	if (!touchBaseValid || touchViewZoom <= 1.0f)
-	{
-		return;
-	}
-	touchViewPanX -= dNx * float(touchBaseOutW) / touchBaseScaleX / touchViewZoom;
-	touchViewPanY -= dNy * float(touchBaseOutH) / touchBaseScaleY / touchViewZoom;
-	TouchClampViewPan();
+	GameController::Ref().PanViewBy({
+		dNx * float(touchBaseOutW) / touchBaseScaleX,
+		dNy * float(touchBaseOutH) / touchBaseScaleY
+	});
 }
 
 // [port] World travel at zoom 1 (v100.2.0): the same two-finger drag
 // moves the chunked world's camera, content following the fingers.
-// Sub-cell motion accumulates so slow drags still travel.
+// Sub-cell motion accumulates so slow drags still travel. Zoomed,
+// the drag pans the view instead (GameModel::PanViewBy above), so
+// this runs only at zoom 1 — the zoom is the game-side one now.
 static float touchWorldPanRemX = 0.0f, touchWorldPanRemY = 0.0f;
 static void TouchWorldPanBy(float dNx, float dNy)
 {
-	if (!touchBaseValid || touchViewZoom > 1.0f)
+	if (!touchBaseValid || GameController::Ref().GetViewZoom() > 1.0f)
 	{
 		return;
 	}
@@ -332,22 +279,20 @@ static void TouchWorldPanBy(float dNx, float dNy)
 
 static void TouchViewReset()
 {
-	touchViewZoom = 1.0f;
-	touchViewPanX = 0.0f;
-	touchViewPanY = 0.0f;
+	GameController::Ref().ResetViewZoom();
 	touchCheckPending = true;
 }
 
 // [port] Proof, printed to stderr (visible in the device console
-// log), that the input transform is the display transform, at the
-// current zoom and pan as well as at rest. The probes are the
-// corners, the centre and the edge midpoints of the *visible region*
-// (which is the whole game frame at zoom 1):
+// log), that the input transform is the display transform. Since
+// v100.2.1 the renderer state is always the base transform, so the
+// probes are the corners, the centre and the edge midpoints of the
+// whole game frame:
 //   - coverage, in stretch mode: a probe's window position must be
-//     the same fraction of the window as the probe is of the visible
-//     region — the property the v100.1.1 build violated, because its
-//     input conversion still described a letterboxed image inside
-//     the stretched display;
+//     the same fraction of the window as the probe is of the frame —
+//     the property the v100.1.1 build violated, because its input
+//     conversion still described a letterboxed image inside the
+//     stretched display;
 //   - agreement: the conversion pair must map each probe back to
 //     itself — within 1 game px through the float conversion
 //     (SDL_RenderWindowToLogical on the window position
@@ -355,6 +300,11 @@ static void TouchViewReset()
 //     through TouchToLogical itself, whose extra slack is the
 //     integer quantisation of the event path (window points and the
 //     final int conversion), not transform error.
+// Appended to the same line: the game-side sim view check
+// (GameModel::CheckViewTransform) — UI points map identically at
+// view zoom 1x and 8x, the sim rect's boundary is exact, and
+// visible-region corner/centre cells round-trip through the view.
+// The line reports PASS only if both halves pass.
 static void TouchCheckTransform(bool stretch, int outW, int outH)
 {
 	int winW = 0, winH = 0;
@@ -362,15 +312,6 @@ static void TouchCheckTransform(bool stretch, int outW, int outH)
 	if (winW <= 0 || winH <= 0)
 	{
 		return;
-	}
-	float left = 0.0f, top = 0.0f;
-	float spanX = float(WINDOWW), spanY = float(WINDOWH);
-	if (touchBaseValid)
-	{
-		spanX = float(touchBaseOutW) / (touchBaseScaleX * touchViewZoom);
-		spanY = float(touchBaseOutH) / (touchBaseScaleY * touchViewZoom);
-		left = touchViewPanX - touchBaseOriginX / (touchBaseScaleX * touchViewZoom);
-		top = touchViewPanY - touchBaseOriginY / (touchBaseScaleY * touchViewZoom);
 	}
 	static const float fractions[][2] = {
 		{ 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 1.0f, 1.0f },
@@ -381,8 +322,8 @@ static void TouchCheckTransform(bool stretch, int outW, int outH)
 	bool ok = true;
 	for (auto &frac : fractions)
 	{
-		float gx = left + frac[0] * spanX;
-		float gy = top + frac[1] * spanY;
+		float gx = frac[0] * float(WINDOWW);
+		float gy = frac[1] * float(WINDOWH);
 		int wx = 0, wy = 0;
 		SDL_RenderLogicalToWindow(sdl_renderer, gx, gy, &wx, &wy);
 		if (stretch)
@@ -406,10 +347,13 @@ static void TouchCheckTransform(bool stretch, int outW, int outH)
 			ok = false;
 		}
 	}
-	fprintf(stderr, "[port] touch transform self-check (%s, output %dx%d, zoom %.2f, pan %.0f,%.0f): %s\n",
+	bool viewOk = GameController::Ref().CheckViewTransform();
+	auto viewPan = GameController::Ref().GetViewPan();
+	fprintf(stderr, "[port] touch transform self-check (%s, output %dx%d): %s; sim view check (zoom %.2f, pan %.0f,%.0f): %s\n",
 	        stretch ? "full-screen stretch" : "letterbox", outW, outH,
-	        double(touchViewZoom), double(touchViewPanX), double(touchViewPanY),
-	        ok ? "PASS" : "FAIL");
+	        ok ? "PASS" : "FAIL",
+	        double(GameController::Ref().GetViewZoom()), double(viewPan.X), double(viewPan.Y),
+	        viewOk ? "PASS" : "FAIL");
 }
 
 // Install the zoom-1 (base) display transform for the current output
@@ -431,19 +375,10 @@ static void TouchInstallBaseTransform(bool stretch, int outW, int outH)
 			SDL_RenderSetLogicalSize(sdl_renderer, 0, 0);
 			SDL_RenderSetScale(sdl_renderer, wantX, wantY);
 		}
-		if (touchViewportCustomised)
-		{
-			// a zoomed frame left a camera viewport behind; the rest
-			// state wants the full-output one
-			SDL_RenderSetViewport(sdl_renderer, nullptr);
-			touchViewportCustomised = false;
-		}
 	}
 	else if (logicalW != WINDOWW || logicalH != WINDOWH)
 	{
-		// the logical-size install recomputes the viewport itself
 		SDL_RenderSetLogicalSize(sdl_renderer, WINDOWW, WINDOWH);
-		touchViewportCustomised = false;
 	}
 }
 
@@ -471,44 +406,15 @@ static void TouchCaptureBase(bool stretch, int outW, int outH)
 	touchBaseValid = true;
 }
 
-// Install the zoomed camera state over the captured base: no logical
-// size, scale = base scale x zoom, and a viewport whose origin is
-// base origin - pan x scale (so game point g is presented at
-// baseOrigin + (g - pan) x scale, exactly the mapping
-// TouchToLogical inverts) and whose size is the game size x scale
-// (so RenderCopy with no destination rect draws the whole texture
-// through it). SDL_RenderSetViewport stores the rect multiplied by
-// the current scale, so the rect is passed in game units; the pan is
-// quantised to whole game pixels, which is also the granularity the
-// self-check's 1 px agreement bound is stated in.
-static void TouchInstallZoomTransform()
-{
-	float z = touchViewZoom;
-	float sx = touchBaseScaleX * z;
-	float sy = touchBaseScaleY * z;
-	int panX = int(std::lround(touchViewPanX));
-	int panY = int(std::lround(touchViewPanY));
-	SDL_RenderSetLogicalSize(sdl_renderer, 0, 0);
-	SDL_RenderSetScale(sdl_renderer, sx, sy);
-	SDL_Rect vp;
-	vp.x = int(std::lround(touchBaseOriginX / sx)) - panX;
-	vp.y = int(std::lround(touchBaseOriginY / sy)) - panY;
-	vp.w = WINDOWW;
-	vp.h = WINDOWH;
-	SDL_RenderSetViewport(sdl_renderer, &vp);
-	touchViewportCustomised = true;
-	touchAppliedZoom = z;
-	touchAppliedPanX = panX;
-	touchAppliedPanY = panY;
-}
-
-// Install the display transform for the current output size and view
-// state, and return whether blit() should present through it (the
-// stretch, or any zoomed view) rather than through the upstream
-// letterbox path. Called from blit() every frame; deriving the state
-// from the live output size (rather than remembering what was set)
-// makes it self-healing after SDLSetScreen recreates the renderer,
-// which resets the state to the letterbox logical size.
+// Install the display transform for the current output size, and
+// return whether blit() should present through it (the stretch)
+// rather than through the upstream letterbox path. Called from
+// blit() every frame; deriving the state from the live output size
+// (rather than remembering what was set) makes it self-healing
+// after SDLSetScreen recreates the renderer, which resets the
+// state to the letterbox logical size. Since v100.2.1 this is the
+// whole story here: the installed state is always the base
+// transform, whatever the game-side sim view zoom is doing.
 static bool TouchApplyDisplayTransform()
 {
 	int outW = 0, outH = 0;
@@ -524,37 +430,8 @@ static bool TouchApplyDisplayTransform()
 	{
 		touchCheckPending = true;
 	}
-	if (touchViewZoom <= 1.0f)
-	{
-		TouchInstallBaseTransform(stretch, outW, outH);
-		TouchCaptureBase(stretch, outW, outH);
-		touchAppliedZoom = 1.0f;
-		touchAppliedPanX = 0;
-		touchAppliedPanY = 0;
-	}
-	else
-	{
-		if (!touchBaseValid || touchBaseOutW != outW || touchBaseOutH != outH ||
-		    touchBaseStretch != stretch || touchBaseRenderer != sdl_renderer)
-		{
-			// No base capture for this geometry: install the base
-			// state for one pass (nothing is presented with it —
-			// the zoom state below replaces it before the copy),
-			// capture it, and re-clamp the pan against the new
-			// spans before installing the camera over it.
-			TouchInstallBaseTransform(stretch, outW, outH);
-			TouchCaptureBase(stretch, outW, outH);
-			TouchClampViewPan();
-			touchAppliedZoom = -1.0f; // force the zoom install below
-		}
-		int panX = int(std::lround(touchViewPanX));
-		int panY = int(std::lround(touchViewPanY));
-		if (touchAppliedZoom != touchViewZoom || touchAppliedPanX != panX ||
-		    touchAppliedPanY != panY || geometryChanged)
-		{
-			TouchInstallZoomTransform();
-		}
-	}
+	TouchInstallBaseTransform(stretch, outW, outH);
+	TouchCaptureBase(stretch, outW, outH);
 	touchAppliedOutW = outW;
 	touchAppliedOutH = outH;
 	touchAppliedRenderer = sdl_renderer;
@@ -563,7 +440,7 @@ static bool TouchApplyDisplayTransform()
 		touchCheckPending = false;
 		TouchCheckTransform(stretch, outW, outH);
 	}
-	return stretch || touchViewZoom > 1.0f;
+	return stretch;
 }
 #endif // TPT_IOS
 
@@ -573,12 +450,14 @@ void blit(pixel *vid)
 #ifdef TPT_IOS
 	// [port] Present through the shared display/input transform (see
 	// TouchApplyDisplayTransform above). When it manages the
-	// presentation (the landscape stretch, or any zoomed view) the
-	// renderer state already describes the mapping, so a plain
-	// full-target copy presents through it, and the state is left in
-	// place afterwards for input conversion. At rest in the letterbox
-	// orientation the upstream path below runs, with the letterbox
-	// state installed.
+	// presentation (the landscape stretch) the renderer state
+	// already describes the mapping, so a plain full-target copy
+	// presents through it, and the state is left in place afterwards
+	// for input conversion. In the letterbox orientation the
+	// upstream path below runs, with the letterbox state installed.
+	// The frame texture itself already contains any sim view zoom:
+	// GameView applied it while drawing the sim into the frame
+	// (v100.2.1), so presentation never needs to know about it.
 	if (TouchApplyDisplayTransform())
 	{
 		SDL_RenderClear(sdl_renderer);
@@ -1170,7 +1049,7 @@ namespace
 				float dist = TouchFingerDistancePoints();
 				if (touchState.gestureLastDistF > 0.0f && dist > 0.0f)
 				{
-					TouchViewZoomAt(touchViewZoom * dist / touchState.gestureLastDistF, midNx, midNy);
+					TouchViewZoomAt(GameController::Ref().GetViewZoom() * dist / touchState.gestureLastDistF, midNx, midNy);
 				}
 				TouchViewPanBy(midNx - touchState.gestureLastMidNx, midNy - touchState.gestureLastMidNy);
 				TouchWorldPanBy(midNx - touchState.gestureLastMidNx, midNy - touchState.gestureLastMidNy);

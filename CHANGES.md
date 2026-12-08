@@ -410,3 +410,71 @@ recorded in its §12. In outline:
   Linux CI workflow (`.github/workflows/chunk-tests.yml`, standard
   free runner) builds and runs them; the iOS workflow remains the
   whole-game compile gate.
+
+## Port v100.2.1 — fixes from the fourth device test
+
+Two defects, both in how the port presents the game (the engine and
+the world model are untouched in kind):
+
+- **Pinch zoom scaled the whole screen** (v100.1.4's design error):
+  the zoom was folded into the SDL renderer's present transform, so
+  the bottom bar, the tool strip and every menu grew with the sim.
+  The zoom now lives on the game side, where the sim's pixels enter
+  the frame. `GameModel` owns the view (zoom 1–8× and a pan, in
+  window-cell coordinates); `GameView::OnDraw` samples the rendered
+  sim through it when blitting into the frame — the tool-strip
+  column is copied 1:1 and everything else in the frame is drawn
+  afterwards at its normal size. Pointer conversion is the exact
+  inverse (`GameModel::ViewToSimPoint`, applied inside
+  `GameController::PointTranslate` after the magnifier's own
+  mapping, which keeps precedence inside its window): points in the
+  sim rect convert through the view, points in UI areas are never
+  converted, and the boundary is the sim rect itself — no dead band,
+  no overlap. `src/PowderToySDL.cpp` is back to exactly the v100.1.3
+  renderer state (the base stretch/letterbox only); the gesture
+  layer forwards pinch/pan/reset to `GameController`
+  (`ZoomViewAt`/`PanViewBy`/`ResetViewZoom`), so two-finger
+  double-tap reset and two-finger-drag world travel at zoom 1 work
+  as before. The transform self-check now covers both mappings: the
+  base probes over the whole frame, plus
+  `GameModel::CheckViewTransform` — UI probe points map identically
+  at 1× and 8×, the sim rect's boundary is exact, and the visible
+  region's corner/centre cells round-trip through the display
+  sampling. Interaction overlays drawn in the frame (brush preview,
+  selection dimming, stamp ghost outline) are converted through the
+  same view; the stamp ghost's thumbnail is not drawn while zoomed
+  (it is cell-scale pixels and cannot be scaled by `BlendImage`;
+  the outline shows the true footprint). This entry supersedes the
+  v100.1.4 entry's description of where the zoom lives; the gesture
+  set it introduced is unchanged.
+- **Black bars between chunks** (v100.2.0's compositing geometry):
+  chunks were composited at the full classic pitch (612×384),
+  including each chunk's outer 4-cell frame — and the engine kills
+  every particle in the frame every tick, so each seam showed the
+  two chunks' dead frames side by side: 8 permanently black cells at
+  every boundary. Chunks now tile by their **interior**: the tiling
+  pitch is 604×376 (`ChunkWorld::ChunkW/H`), the single world →
+  sim-local conversion is `ChunkWorld::LocalOf` (its result is
+  always an interior cell), compositing copies only each chunk's
+  interior rect, and tool routing, sampling and stamp placement all
+  go through the same conversion, so display and input cannot
+  disagree about the geometry. The old origin-view fast path is
+  gone (under interior tiling even the origin window spans up to
+  four chunks); the window's chunks are always resident, so
+  compositing always sees the whole window. Seam handovers are
+  unchanged — their translations were already interior-consistent,
+  and the new tests prove the tiling against them: world adjacency
+  is local adjacency across seams (no gap, no overlap), and content
+  created at the two world cells facing each other across a seam
+  lands in the facing interior columns and is conserved while
+  ticking. Cross-seam air relaxation now pairs the world-adjacent
+  interior air columns (it paired the frame columns, which were the
+  adjacent pair only under the old pitch); heat conduction already
+  paired the living surfaces and is unchanged. `TPTW` world saves
+  are now written as format version 2; version 1 files still load
+  (per-chunk contents are identical — only the stored camera is
+  interpreted under the new tiling, so a v1 world can reappear
+  shifted by up to a frame width per chunk of distance from the
+  origin). The active box can reach 5×5 chunks in rare camera
+  alignments under the smaller pitch; the resident budget yields to
+  the box in that case, as documented in `ChunkWorld.h`.

@@ -127,6 +127,14 @@ public:
 	GameModel *GetGameModel() { return gameModel; }
 	void ShiftWorldCameraCells(int dx, int dy);
 	void PanWorldCamera(int dxCells, int dyCells);
+	// [port] Sim view zoom forwards (v100.2.1): the touch layer's
+	// pinch/pan/reset gestures drive the game-side view in GameModel.
+	float GetViewZoom();
+	Vec2<float> GetViewPan();
+	void ZoomViewAt(float newZoom, Vec2<float> anchorFrame);
+	void PanViewBy(Vec2<float> fingerDeltaFrame);
+	void ResetViewZoom();
+	bool CheckViewTransform();
 	bool GetPaused() const;
 	void SetPaused(bool pauseState);
 	void SetPaused();

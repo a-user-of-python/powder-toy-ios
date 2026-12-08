@@ -58,17 +58,21 @@ onto it as follows:
 | Drag with two fingers in the simulation area | Pans the zoomed view; at full view (zoom 1) it travels the infinite world instead — the world follows your fingers |
 | Pinch / drag with two fingers outside the simulation area | Mouse wheel: scrolls the panel or menu under your fingers |
 
-**Zooming the view.** Pinching in the simulation area zooms the whole
-view — simulation, tool strip and all — from 1× to 8×, so individual
-cells can be made big enough to edit precisely. Drag with two fingers
-to pan while zoomed; double-tap with two fingers to return to the full
-view. Zooming is purely a view change: the simulation grid, saves and
-element behaviour are unaffected, and drawing (finger or Pencil) lands
-on the exact cell shown under the tip at any zoom level — the zoom is a
-camera over the same display/input transform described above, not a
-separate mapping. Note that the pinch **no longer changes the brush
-size** (it did before port v100.1.4); brush size is set in the game's
-own brush menu, or by the optional Pencil pressure setting below.
+**Zooming the view.** Pinching in the simulation area zooms the
+simulation only — from 1× to 8×, so individual cells can be made big
+enough to edit precisely — while the tool strip, the bottom bar and
+every menu stay at their normal size and keep working exactly as at
+full view. Drag with two fingers to pan while zoomed; double-tap with
+two fingers to return to the full view. Zooming is purely a view
+change: the simulation grid, saves and element behaviour are
+unaffected, and drawing (finger or Pencil) lands on the exact cell
+shown under the tip at any zoom level — the picture and the input use
+one and the same conversion, applied where the simulation is drawn
+into the frame (port v100.2.1; before that the zoom scaled the whole
+screen, menus included). Note that the pinch **no longer changes the
+brush size** (it did before port v100.1.4); brush size is set in the
+game's own brush menu, or by the optional Pencil pressure setting
+below.
 
 While you draw, the game's zoom window (magnifier) appears and follows
 your finger so you can see the cells you are placing; it hides again when
@@ -82,7 +86,12 @@ everything you build there behaves as it always did. Travel by dragging
 with two fingers at full view (or Shift+arrow keys on a hardware
 keyboard): new chunks appear as you arrive, particles, fire, heat and
 air cross the borders between chunks, and chunks far behind you fall
-asleep and stop simulating until you come back. There are honest
+asleep and stop simulating until you come back. The chunks tile
+seamlessly: each contributes its living interior (604×376 cells — the
+engine keeps a chunk's outer 4-cell frame permanently empty, and that
+frame is not part of the world), so the world reads as one continuous
+surface with no borders or bars between chunks (port v100.2.1; the
+first infinite-canvas build showed black bars at the seams). There are honest
 limits, surfaced rather than hidden: at most 16 chunks are awake at
 once (the ones around you), a sleeping chunk is frozen exactly as you
 left it, effects that cross a border resolve up to one tick later than

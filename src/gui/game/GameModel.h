@@ -76,6 +76,22 @@ private:
 	ChunkWorld world;
 	Simulation *sim = nullptr;
 	Vec2<int> worldCam = { 0, 0 }; // world cell coords of the frame's top-left cell
+
+	// [port] Sim view zoom (v100.2.1, third touch verdict): the pinch
+	// zoom applies ONLY to the simulation area. v100.1.4 implemented
+	// it in the SDL renderer's whole-screen present transform, so the
+	// bottom bar, the tool strip and every menu scaled with the sim.
+	// The view now lives here, on the game side of the frame: GameView
+	// samples the sim's rendered pixels through it when it blits them
+	// into the frame, and GameController::PointTranslate converts
+	// pointer points through its exact inverse. UI points (outside
+	// the sim rect) are never converted — the two regions meet at the
+	// sim rect's edge with no dead band and no overlap. viewPan is the
+	// window cell at the visible region's top-left corner, in window
+	// (frame) cell coords; the visible region spans XRES/viewZoom x
+	// YRES/viewZoom cells.
+	float viewZoom = 1.0f;
+	Vec2<float> viewPan = { 0.0f, 0.0f };
 	bool paused = false;
 	int queuedFrames = 0;
 	Renderer * ren;
@@ -342,6 +358,35 @@ public:
 
 	// [port] Chunked world API (v100.2.0).
 	ChunkWorld &GetWorld() { return world; }
+	// [port] Sim view zoom API (v100.2.1; see the viewZoom member).
+	// Zoom range matches the v100.1.4 gesture: 1x to 8x.
+	static constexpr float ViewZoomMin = 1.0f;
+	static constexpr float ViewZoomMax = 8.0f;
+	float GetViewZoom() const { return viewZoom; }
+	Vec2<float> GetViewPan() const { return viewPan; }
+	// Set the zoom, keeping the window cell under anchorFrame (a
+	// frame-space point inside the sim rect) under the anchor.
+	void SetViewZoom(float newZoom, Vec2<float> anchorFrame);
+	// Pan by a finger delta in frame pixels: the view moves with the
+	// finger, so the visible region's origin moves the other way,
+	// scaled by the zoom.
+	void PanViewBy(Vec2<float> fingerDeltaFrame);
+	void ResetViewZoom();
+	// The one pointer conversion for the sim view: a frame-space
+	// point inside the sim rect maps to the window cell displayed
+	// there; any other point (UI areas) is returned unchanged, at
+	// every zoom level.
+	ui::Point ViewToSimPoint(ui::Point framePoint) const;
+	// The display direction: the frame-space position at which a
+	// window cell is drawn. Exact inverse of ViewToSimPoint.
+	Vec2<float> SimToFramePoint(Vec2<float> cell) const;
+	// Self-check for the view mapping (the touch layer runs it
+	// alongside its display-transform check): UI probe points map
+	// identically at 1x and 8x, the sim rect's boundary is exact, and
+	// visible-region corner/centre cells round-trip through the
+	// display sampling. Restores the live view state before returning.
+	bool CheckViewTransform();
+
 	Vec2<int> GetWorldOrigin() const { return worldCam; }
 	void SetWorldOrigin(Vec2<int> newOrigin);
 	void ShiftWorldOrigin(Vec2<int> delta) { SetWorldOrigin(worldCam + delta); }

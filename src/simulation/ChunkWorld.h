@@ -7,6 +7,20 @@
 // exchanges (particle handover, heat conduction, air relaxation), manages
 // residency (active box, sleeping via GameSave snapshots, hard budgets),
 // and serialises the whole world to/from the TPTW container format.
+//
+// [port v100.2.1] World geometry: chunks tile by their INTERIOR. The
+// engine kills every particle in a chunk's outer CELL-wide frame on
+// every tick, so a chunk's living cells are its interior
+// [CELL, XRES-CELL) x [CELL, YRES-CELL) — 604x376 cells. World cell
+// coordinates therefore tile at that pitch (ChunkW x ChunkH below):
+// world cell w belongs to chunk ChunkOf(w) at sim-local cell
+// LocalOf(w), which is always an interior cell. v100.2.0 tiled at the
+// full 612x384 pitch instead, so every seam carried the two chunks'
+// dead frames side by side — 8 permanently black cells at every chunk
+// boundary on screen (third infinite-canvas device verdict). The
+// single conversion implementation is LocalOf/WorldOf here; tool
+// routing, sampling and compositing all go through them so display
+// and input can never disagree about the geometry again.
 #include "SimulationConfig.h"
 #include "Particle.h"
 #include <cstdint>
@@ -22,8 +36,11 @@ class FrameTime;
 class ChunkWorld
 {
 public:
-	static constexpr int ChunkW = XRES; // 612
-	static constexpr int ChunkH = YRES; // 384
+	// Tiling pitch = the chunk interior (v100.2.1, see the header
+	// comment): a chunk contributes ChunkW x ChunkH living cells to
+	// the world; its CELL-wide frame exists only inside its Simulation.
+	static constexpr int ChunkW = XRES - 2 * CELL; // 604
+	static constexpr int ChunkH = YRES - 2 * CELL; // 376
 	static constexpr int MaxResident = 16; // hard budget, see design note section 3
 	static constexpr uint64_t SleepAfterTicks = 600; // idle ticks before a chunk outside the active box sleeps
 
@@ -93,9 +110,30 @@ public:
 	{
 		return { FloorDiv(wx, ChunkW), FloorDiv(wy, ChunkH) };
 	}
+	// World cell coords of the chunk's interior top-left cell (its
+	// sim-local (CELL, CELL)).
 	static Vec2<int> ChunkOrigin(int cx, int cy)
 	{
 		return { cx * ChunkW, cy * ChunkH };
+	}
+	// The single world -> sim-local conversion (v100.2.1): the result
+	// is always an interior cell of ChunkOf(wx, wy), and adjacent
+	// world cells map to adjacent locals — the same chunk's next
+	// interior cell, or the neighbouring chunk's first interior cell
+	// across a seam. No world cell maps into a frame, so nothing the
+	// player can point at is dead space.
+	static Vec2<int> LocalOf(int wx, int wy)
+	{
+		auto [cx, cy] = ChunkOf(wx, wy);
+		return { wx - cx * ChunkW + CELL, wy - cy * ChunkH + CELL };
+	}
+	// Inverse of LocalOf: the world cell of a chunk's sim-local cell.
+	// Only meaningful for interior locals; frame locals map onto the
+	// neighbouring chunk's territory, which is exactly why the world
+	// has no coordinates for them.
+	static Vec2<int> WorldOf(int cx, int cy, int lx, int ly)
+	{
+		return { cx * ChunkW + lx - CELL, cy * ChunkH + ly - CELL };
 	}
 
 	// Drop every chunk and recreate a single empty origin chunk.
@@ -117,7 +155,11 @@ public:
 
 	// Keep the chunks intersecting the window at cam, plus their
 	// 8-neighbourhood, resident (waking sleeping ones; absent ones stay
-	// absent except the focus chunk, which FocusSim owns).
+	// absent except the focus chunk, which FocusSim owns). With the
+	// interior tiling pitch (v100.2.1) a misaligned window can touch
+	// 3x3 chunks, so the box can reach 5x5 in rare alignments; the
+	// resident budget in TickAll yields to the box in that case (it
+	// only force-sleeps chunks outside it).
 	void SetActiveBox(Vec2<int> cam);
 
 	// One full world tick: every resident chunk ticks once in (cy, cx)

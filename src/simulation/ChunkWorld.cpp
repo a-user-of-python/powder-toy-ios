@@ -79,7 +79,9 @@ Simulation *ChunkWorld::WriteSim(int cx, int cy)
 Simulation *ChunkWorld::FocusSim(Vec2<int> cam)
 {
 	activeCam = cam;
-	auto centre = cam + Vec2<int>{ ChunkW / 2, ChunkH / 2 };
+	// The window is XRES x YRES world cells (the classic frame); its
+	// centre is a window extent, not a tiling quantity (v100.2.1).
+	auto centre = cam + Vec2<int>{ XRES / 2, YRES / 2 };
 	auto [cx, cy] = ChunkOf(centre.X, centre.Y);
 	return WriteSim(cx, cy);
 }
@@ -88,7 +90,7 @@ void ChunkWorld::SetActiveBox(Vec2<int> cam)
 {
 	activeCam = cam;
 	auto minC = ChunkOf(cam.X, cam.Y);
-	auto maxC = ChunkOf(cam.X + ChunkW - 1, cam.Y + ChunkH - 1);
+	auto maxC = ChunkOf(cam.X + XRES - 1, cam.Y + YRES - 1);
 	for (int cy = minC.second - 1; cy <= maxC.second + 1; cy++)
 	{
 		for (int cx = minC.first - 1; cx <= maxC.first + 1; cx++)
@@ -187,7 +189,7 @@ void ChunkWorld::TickAll()
 	// Residency management: sleep chunks outside the active box that have
 	// shown no activity for SleepAfterTicks; drop chunks that are empty.
 	auto minC = ChunkOf(activeCam.X, activeCam.Y);
-	auto maxC = ChunkOf(activeCam.X + ChunkW - 1, activeCam.Y + ChunkH - 1);
+	auto maxC = ChunkOf(activeCam.X + XRES - 1, activeCam.Y + YRES - 1);
 	auto inBox = [&](int cx, int cy) {
 		return cx >= minC.first - 1 && cx <= maxC.first + 1 &&
 		       cy >= minC.second - 1 && cy <= maxC.second + 1;
@@ -304,30 +306,38 @@ void ChunkWorld::ExchangeAirAndHeat(Simulation &a, Simulation &b, bool horizonta
 		x = m;
 		y = m;
 	};
+	// The paired air columns are the two that are adjacent IN THE
+	// WORLD. Under the interior tiling (v100.2.1) those are a's last
+	// interior air column and b's first interior air column: air block
+	// column XCELLS-2 of a sits immediately west of block column 1 of
+	// b. (v100.2.0 paired the frame columns XCELLS-1 and 0, which were
+	// the world-adjacent pair under the old full-screen pitch; the
+	// frame air columns themselves are inside each chunk's own dead
+	// frame now and face nothing.)
 	if (horizontal)
 	{
-		// a's right air column faces b's left air column.
+		// a's right interior air column faces b's left interior one.
 		for (int y = 0; y < YCELLS; y++)
 		{
-			relax(a.pv[y][XCELLS - 1], b.pv[y][0]);
-			relax(a.vx[y][XCELLS - 1], b.vx[y][0]);
-			relax(a.vy[y][XCELLS - 1], b.vy[y][0]);
-			relax(a.hv[y][XCELLS - 1], b.hv[y][0]);
-			relax(a.fvx[y][XCELLS - 1], b.fvx[y][0]);
-			relax(a.fvy[y][XCELLS - 1], b.fvy[y][0]);
+			relax(a.pv[y][XCELLS - 2], b.pv[y][1]);
+			relax(a.vx[y][XCELLS - 2], b.vx[y][1]);
+			relax(a.vy[y][XCELLS - 2], b.vy[y][1]);
+			relax(a.hv[y][XCELLS - 2], b.hv[y][1]);
+			relax(a.fvx[y][XCELLS - 2], b.fvx[y][1]);
+			relax(a.fvy[y][XCELLS - 2], b.fvy[y][1]);
 		}
 	}
 	else
 	{
-		// a's bottom air row faces b's top air row.
+		// a's bottom interior air row faces b's top interior one.
 		for (int x = 0; x < XCELLS; x++)
 		{
-			relax(a.pv[YCELLS - 1][x], b.pv[0][x]);
-			relax(a.vx[YCELLS - 1][x], b.vx[0][x]);
-			relax(a.vy[YCELLS - 1][x], b.vy[0][x]);
-			relax(a.hv[YCELLS - 1][x], b.hv[0][x]);
-			relax(a.fvx[YCELLS - 1][x], b.fvx[0][x]);
-			relax(a.fvy[YCELLS - 1][x], b.fvy[0][x]);
+			relax(a.pv[YCELLS - 2][x], b.pv[1][x]);
+			relax(a.vx[YCELLS - 2][x], b.vx[1][x]);
+			relax(a.vy[YCELLS - 2][x], b.vy[1][x]);
+			relax(a.hv[YCELLS - 2][x], b.hv[1][x]);
+			relax(a.fvx[YCELLS - 2][x], b.fvx[1][x]);
+			relax(a.fvy[YCELLS - 2][x], b.fvy[1][x]);
 		}
 	}
 	// Conductive heat exchange between the chunks' facing living
@@ -622,7 +632,14 @@ std::vector<char> ChunkWorld::Serialise(Vec2<int> cam)
 {
 	std::vector<char> out;
 	out.insert(out.end(), { 'T', 'P', 'T', 'W' });
-	PutU32(out, 1); // format version
+	// Format version 2 (v100.2.1): the per-chunk GameSave blobs are
+	// unchanged from version 1; only the world geometry they tile in
+	// changed (interior pitch, see ChunkWorld.h). Version 1 files
+	// still load — their chunk contents are identical; only the
+	// stored camera's world position is interpreted under the new
+	// tiling, so a v1 world can reappear shifted by up to a frame
+	// width per chunk of distance from the origin.
+	PutU32(out, 2); // format version
 	PutU32(out, uint32_t(cam.X));
 	PutU32(out, uint32_t(cam.Y));
 	PutU64(out, tickCount);
@@ -667,7 +684,7 @@ bool ChunkWorld::Deserialise(const std::vector<char> &data, Vec2<int> &camOut)
 	Reader r{ data, 4 };
 	uint32_t version = 0, camX = 0, camY = 0, count = 0;
 	uint64_t storedTick = 0;
-	if (!r.GetU32(version) || version != 1)
+	if (!r.GetU32(version) || (version != 1 && version != 2))
 		return false;
 	if (!r.GetU32(camX) || !r.GetU32(camY) || !r.GetU64(storedTick) || !r.GetU32(count))
 		return false;

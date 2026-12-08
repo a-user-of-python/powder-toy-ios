@@ -271,7 +271,11 @@ void GameController::PlaceSave(ui::Point position)
 			{
 				auto *chunkSim = world.WriteSim(cx, cy);
 				auto chunkBlockOrigin = ChunkWorld::ChunkOrigin(cx, cy) / CELL;
-				chunkSim->Load(placeSave, !gameView->ShiftBehaviour(), wMin - chunkBlockOrigin);
+				// [port v100.2.1] +1 block: ChunkOrigin is the chunk's
+				// INTERIOR origin under the interior tiling, and a
+				// sim's block (0,0) is its frame block — the stamp's
+				// world block lands one block further in.
+				chunkSim->Load(placeSave, !gameView->ShiftBehaviour(), wMin - chunkBlockOrigin + Vec2<int>{ 1, 1 });
 			}
 		}
 		gameModel->SetPaused(placeSave->paused | gameModel->GetPaused());
@@ -374,7 +378,17 @@ ui::Point GameController::PointTranslate(ui::Point point)
 	if(point.X < 0)
 		point.X = 0;
 
-	return gameModel->AdjustZoomCoords(point);
+	// [port v100.2.1] Two conversions can apply to a sim point, and
+	// they are kept disjoint: inside the magnifier window the
+	// magnifier's own mapping wins (it is a frame-space overlay);
+	// everywhere else the sim view zoom (GameModel::ViewToSimPoint)
+	// converts. Callers only pass sim-intent points (clamped into the
+	// sim rect above, as upstream); UI components never come through
+	// here — they receive raw frame points from the window dispatch,
+	// which is what keeps UI hit-testing exact at every zoom level.
+	if (gameModel->MouseInZoom(point))
+		return gameModel->AdjustZoomCoords(point);
+	return gameModel->ViewToSimPoint(point);
 }
 
 ui::Point GameController::NormaliseBlockCoord(ui::Point point)
@@ -393,12 +407,16 @@ namespace
 	struct ChunkTarget
 	{
 		Simulation *sim;
-		Vec2<int> frameOrigin; // chunk's top-left cell in frame coordinates
+		// Frame coordinates of the chunk's sim-local (0,0) cell, so
+		// Local() below is exactly ChunkWorld::LocalOf of the point's
+		// world cell. Sim-local (0,0) sits one frame width (CELL)
+		// before the chunk's interior origin (v100.2.1).
+		Vec2<int> frameOrigin;
 	};
 
 	ChunkTarget ToTarget(GameModel *model, int cx, int cy)
 	{
-		return { model->GetWorld().WriteSim(cx, cy), ChunkWorld::ChunkOrigin(cx, cy) - model->GetWorldOrigin() };
+		return { model->GetWorld().WriteSim(cx, cy), ChunkWorld::ChunkOrigin(cx, cy) - Vec2<int>{ CELL, CELL } - model->GetWorldOrigin() };
 	}
 
 	std::vector<ChunkTarget> WorldTargets(GameModel *model, Vec2<int> wMin, Vec2<int> wMax)
@@ -437,7 +455,7 @@ namespace
 		{
 			return SimulationSample{};
 		}
-		auto local = w - ChunkWorld::ChunkOrigin(c.first, c.second);
+		auto local = ChunkWorld::LocalOf(w.X, w.Y);
 		return sim->GetSample(local.X, local.Y);
 	}
 
@@ -1944,6 +1962,36 @@ void GameController::ShiftWorldCameraCells(int dx, int dy)
 void GameController::PanWorldCamera(int dxCells, int dyCells)
 {
 	gameModel->ShiftWorldOrigin({ dxCells, dyCells });
+}
+
+float GameController::GetViewZoom()
+{
+	return gameModel->GetViewZoom();
+}
+
+Vec2<float> GameController::GetViewPan()
+{
+	return gameModel->GetViewPan();
+}
+
+void GameController::ZoomViewAt(float newZoom, Vec2<float> anchorFrame)
+{
+	gameModel->SetViewZoom(newZoom, anchorFrame);
+}
+
+void GameController::PanViewBy(Vec2<float> fingerDeltaFrame)
+{
+	gameModel->PanViewBy(fingerDeltaFrame);
+}
+
+void GameController::ResetViewZoom()
+{
+	gameModel->ResetViewZoom();
+}
+
+bool GameController::CheckViewTransform()
+{
+	return gameModel->CheckViewTransform();
 }
 
 void GameController::SetToolIndex(ByteString identifier, std::optional<int> index)

@@ -1264,20 +1264,20 @@ void GameView::OnMouseUp(int x, int y, unsigned button)
 			drawPoint2 = finalDrawPoint2;
 			if (drawSnap && drawMode == DrawLine)
 			{
-				finalDrawPoint2 = lineSnapCoords(c->PointTranslate(drawPoint1), drawPoint2);
+				finalDrawPoint2 = lineSnapCoords(SnapAnchor(drawPoint1), drawPoint2);
 			}
 			if (drawSnap && drawMode == DrawRect)
 			{
-				finalDrawPoint2 = rectSnapCoords(c->PointTranslate(drawPoint1), drawPoint2);
+				finalDrawPoint2 = rectSnapCoords(SnapAnchor(drawPoint1), drawPoint2);
 			}
 
 			if (drawMode == DrawRect)
 			{
-				c->DrawRect(toolIndex, c->PointTranslate(drawPoint1), finalDrawPoint2);
+				c->DrawRect(toolIndex, SnapAnchor(drawPoint1), finalDrawPoint2);
 			}
 			if (drawMode == DrawLine)
 			{
-				c->DrawLine(toolIndex, c->PointTranslate(drawPoint1), finalDrawPoint2);
+				c->DrawLine(toolIndex, SnapAnchor(drawPoint1), finalDrawPoint2);
 			}
 		}
 		else if (drawMode == DrawPoints)
@@ -1758,8 +1758,8 @@ void GameView::OnTick()
 		{
 			ui::Point drawPoint2 = currentMouse;
 			if (altBehaviour)
-				drawPoint2 = lineSnapCoords(c->PointTranslate(drawPoint1), currentMouse);
-			c->ToolDrag(toolIndex, c->PointTranslate(drawPoint1), c->PointTranslate(drawPoint2));
+				drawPoint2 = lineSnapCoords(SnapAnchor(drawPoint1), currentMouse);
+			c->ToolDrag(toolIndex, SnapAnchor(drawPoint1), c->PointTranslate(drawPoint2));
 		}
 	}
 
@@ -2161,72 +2161,74 @@ void GameView::SetSaveButtonTooltips()
 void GameView::RenderSimulation(const RenderableSimulation &sim, bool handleEvents)
 {
 	// [port] Chunked world compositing (v100.2.0, docs/INFINITE-DESIGN.md
-	// section 8): when the camera window is not exactly the origin chunk,
-	// render each visible chunk on its own and composite the window.
-	// The classic single-chunk path below is untouched for the origin.
+	// section 8): render each visible chunk on its own and composite
+	// the window.
+	//
+	// [port v100.2.1] Chunks tile by their INTERIOR (see ChunkWorld.h):
+	// only each chunk's interior rect — sim-local [CELL, XRES-CELL) x
+	// [CELL, YRES-CELL) — is copied, at the interior pitch (604x376),
+	// so adjacent chunks butt directly against each other on screen.
+	// v100.2.0 copied each chunk's full 612x384 frame at the full
+	// pitch instead; since the engine keeps every frame cell dead,
+	// each seam showed the two chunks' frames side by side — a band
+	// of 8 permanently black cells at every chunk boundary (third
+	// infinite-canvas device verdict). The interior is also exactly
+	// the set of cells ChunkWorld::LocalOf can name, so what is drawn
+	// and what tools act on are the same cells, once each.
+	//
+	// There is no single-chunk fast path any more: under the interior
+	// tiling even the origin window spans up to four chunks, and the
+	// classic direct render would be shifted a frame width out of
+	// place. The window's chunks are always resident (SetActiveBox),
+	// so compositing always sees the whole window.
 	auto *model = c->GetGameModel();
 	auto cam = model->GetWorldOrigin();
-	bool originView = cam.X == 0 && cam.Y == 0;
-	if (!originView)
+	auto &world = model->GetWorld();
+	auto c0 = ChunkWorld::ChunkOf(cam.X, cam.Y);
+	auto c1 = ChunkWorld::ChunkOf(cam.X + XRES - 1, cam.Y + YRES - 1);
+	std::fill(worldComposite.Base.begin(), worldComposite.Base.end(), 0);
+	if (handleEvents)
 	{
-		auto &world = model->GetWorld();
-		auto c0 = ChunkWorld::ChunkOf(cam.X, cam.Y);
-		auto c1 = ChunkWorld::ChunkOf(cam.X + XRES - 1, cam.Y + YRES - 1);
-		std::fill(worldComposite.Base.begin(), worldComposite.Base.end(), 0);
-		if (handleEvents)
+		ren->sim = &sim;
+		c->BeforeSimDraw();
+	}
+	for (int cy = c0.second; cy <= c1.second; cy++)
+	{
+		for (int cx = c0.first; cx <= c1.first; cx++)
 		{
-			ren->sim = &sim;
-			c->BeforeSimDraw();
-		}
-		for (int cy = c0.second; cy <= c1.second; cy++)
-		{
-			for (int cx = c0.first; cx <= c1.first; cx++)
+			auto *chunkSim = world.ResidentSim(cx, cy);
+			if (!chunkSim)
 			{
-				auto *chunkSim = world.ResidentSim(cx, cy);
-				if (!chunkSim)
+				continue;
+			}
+			ren->sim = chunkSim;
+			ren->Clear();
+			ren->RenderBackground();
+			{
+				// we may write graphicscache here
+				auto &sd = SimulationData::Ref();
+				std::unique_lock lk(sd.elementGraphicsMx);
+				ren->RenderSimulation();
+			}
+			// Intersect the chunk's interior rect with the window. The
+			// source offset inside the chunk's own render is the same
+			// intersection shifted by the frame width: the interior
+			// starts at sim-local (CELL, CELL).
+			auto interiorPos = ChunkWorld::ChunkOrigin(cx, cy) - cam;
+			auto dstRect = RectSized(interiorPos, Vec2<int>{ ChunkWorld::ChunkW, ChunkWorld::ChunkH }) & RectSized(Vec2<int>{ 0, 0 }, Vec2<int>{ XRES, YRES });
+			if (dstRect.size.X > 0 && dstRect.size.Y > 0)
+			{
+				auto srcPos = dstRect.pos - interiorPos + Vec2<int>{ CELL, CELL };
+				for (int y = 0; y < dstRect.size.Y; y++)
 				{
-					continue;
-				}
-				ren->sim = chunkSim;
-				ren->Clear();
-				ren->RenderBackground();
-				{
-					auto &sd = SimulationData::Ref();
-					std::unique_lock lk(sd.elementGraphicsMx);
-					ren->RenderSimulation();
-				}
-				// Intersect the chunk's frame rect with the window.
-				auto chunkFramePos = ChunkWorld::ChunkOrigin(cx, cy) - cam;
-				auto srcRect = RectSized(chunkFramePos, Vec2<int>{ XRES, YRES }) & RectSized(Vec2<int>{ 0, 0 }, Vec2<int>{ XRES, YRES });
-				if (srcRect.size.X > 0 && srcRect.size.Y > 0)
-				{
-					auto chunkLocal = srcRect.pos - chunkFramePos;
-					for (int y = 0; y < srcRect.size.Y; y++)
-					{
-						auto srcIt = ren->GetVideo().RowIterator({ chunkLocal.X, chunkLocal.Y + y });
-						auto dstIt = worldComposite.RowIterator({ srcRect.pos.X, srcRect.pos.Y + y });
-						std::copy_n(srcIt, srcRect.size.X, dstIt);
-					}
+					auto srcIt = ren->GetVideo().RowIterator({ srcPos.X, srcPos.Y + y });
+					auto dstIt = worldComposite.RowIterator({ dstRect.pos.X, dstRect.pos.Y + y });
+					std::copy_n(srcIt, dstRect.size.X, dstIt);
 				}
 			}
 		}
-		ren->BlitFrom(worldComposite, RectSized(Vec2<int>{ 0, 0 }, Vec2<int>{ XRES, YRES }), Vec2<int>{ 0, 0 });
-		ren->sim = nullptr;
-		return;
 	}
-	ren->sim = &sim;
-	ren->Clear();
-	ren->RenderBackground();
-	if (handleEvents)
-	{
-		c->BeforeSimDraw();
-	}
-	{
-		// we may write graphicscache here
-		auto &sd = SimulationData::Ref();
-		std::unique_lock lk(sd.elementGraphicsMx);
-		ren->RenderSimulation();
-	}
+	ren->BlitFrom(worldComposite, RectSized(Vec2<int>{ 0, 0 }, Vec2<int>{ XRES, YRES }), Vec2<int>{ 0, 0 });
 	ren->sim = nullptr;
 }
 
@@ -2266,7 +2268,51 @@ void GameView::OnDraw()
 		}
 	}
 
-	std::copy_n(rendererFrame->data(), rendererFrame->Size().X * rendererFrame->Size().Y, g->Data());
+	// [port v100.2.1] The sim view zoom lives HERE, where the sim's
+	// rendered pixels enter the frame — not in the whole-screen
+	// present transform, where v100.1.4 put it (so the bottom bar,
+	// the tool strip and every menu scaled with the sim; third touch
+	// verdict). At zoom 1 this is the plain copy it has always been.
+	// Zoomed, the sim area is sampled through the view
+	// (GameModel::ViewToSimPoint, the same mapping pointer input
+	// uses, so picture and input cannot disagree) and the tool strip
+	// column is copied 1:1; everything else in the frame — the bottom
+	// bar and all UI drawn after this — renders at its normal size.
+	auto *gameModel = c->GetGameModel();
+	float viewZoom = gameModel->GetViewZoom();
+	bool viewZoomed = viewZoom > 1.0f;
+	if (!viewZoomed)
+	{
+		std::copy_n(rendererFrame->data(), rendererFrame->Size().X * rendererFrame->Size().Y, g->Data());
+	}
+	else
+	{
+		auto viewPan = gameModel->GetViewPan();
+		auto *srcFrame = rendererFrame->data();
+		auto *dstFrame = g->Data();
+		int srcStride = rendererFrame->Size().X;
+		int srcXTab[XRES];
+		for (int x = 0; x < XRES; x++)
+			srcXTab[x] = std::clamp(int(std::floor(viewPan.X + x / viewZoom)), 0, XRES - 1);
+		for (int y = 0; y < YRES; y++)
+		{
+			int srcY = std::clamp(int(std::floor(viewPan.Y + y / viewZoom)), 0, YRES - 1);
+			auto *srcRow = srcFrame + srcY * srcStride;
+			auto *dstRow = dstFrame + y * WINDOWW;
+			for (int x = 0; x < XRES; x++)
+				dstRow[x] = srcRow[srcXTab[x]];
+			std::copy_n(srcRow + XRES, BARSIZE, dstRow + XRES);
+		}
+	}
+	// Display position of a sim cell, for the interaction overlays
+	// drawn below (brush preview, selection, stamp ghost): the
+	// identity at zoom 1, SimToFramePoint when zoomed.
+	auto cellToFrame = [&](ui::Point cellPoint) -> ui::Point {
+		if (!viewZoomed)
+			return cellPoint;
+		auto f = gameModel->SimToFramePoint(Vec2<float>{ float(cellPoint.X), float(cellPoint.Y) });
+		return ui::Point(int(std::floor(f.X)), int(std::floor(f.Y)));
+	};
 
 	if (showBrush && selectMode == SelectNone && (!zoomEnabled || zoomCursorFixed) && activeBrush && (isMouseDown || (currentMouse.X >= 0 && currentMouse.X < XRES && currentMouse.Y >= 0 && currentMouse.Y < YRES)))
 	{
@@ -2279,11 +2325,33 @@ void GameView::OnDraw()
 			initialDrawPoint = c->NormaliseBlockCoord(initialDrawPoint);
 		}
 
+		// [port v100.2.1] All preview geometry is computed in sim
+		// cells exactly as upstream (including the snap calls, whose
+		// anchor goes through SnapAnchor), then drawn at the cells'
+		// display positions via cellToFrame; the brush outline is
+		// scaled by the zoom for the Render* calls and restored
+		// immediately after, so the real brush — and the strokes it
+		// makes through PointTranslate — is never affected. The
+		// scaling goes through the model's brush (activeBrush is its
+		// const view of the same object; the identity check keeps
+		// that assumption honest).
+		ui::Point savedBrushRadius = { 0, 0 };
+		Brush *scalableBrush = nullptr;
+		if (viewZoomed && &gameModel->GetBrush() == activeBrush)
+		{
+			scalableBrush = &gameModel->GetBrush();
+			savedBrushRadius = scalableBrush->GetRadius();
+			scalableBrush->SetRadius(ui::Point(
+				std::max(1, int(std::floor(savedBrushRadius.X * viewZoom))),
+				std::max(1, int(std::floor(savedBrushRadius.Y * viewZoom)))));
+		}
+		bool brushRadiusScaled = scalableBrush != nullptr;
+
 		if (drawMode == DrawRect && isMouseDown)
 		{
 			if (drawSnap)
 			{
-				finalCurrentMouse = rectSnapCoords(c->PointTranslate(initialDrawPoint), finalCurrentMouse);
+				finalCurrentMouse = rectSnapCoords(SnapAnchor(initialDrawPoint), finalCurrentMouse);
 			}
 			if (wallBrush)
 			{
@@ -2297,28 +2365,33 @@ void GameView::OnDraw()
 				else
 					initialDrawPoint.Y += CELL-1;
 			}
-			activeBrush->RenderRect(g, c->PointTranslate(initialDrawPoint), finalCurrentMouse);
+			activeBrush->RenderRect(g, cellToFrame(SnapAnchor(initialDrawPoint)), cellToFrame(finalCurrentMouse));
 		}
 		else if (drawMode == DrawLine && isMouseDown)
 		{
 			if (drawSnap)
 			{
-				finalCurrentMouse = lineSnapCoords(c->PointTranslate(initialDrawPoint), finalCurrentMouse);
+				finalCurrentMouse = lineSnapCoords(SnapAnchor(initialDrawPoint), finalCurrentMouse);
 			}
-			activeBrush->RenderLine(g, c->PointTranslate(initialDrawPoint), finalCurrentMouse);
+			activeBrush->RenderLine(g, cellToFrame(SnapAnchor(initialDrawPoint)), cellToFrame(finalCurrentMouse));
 		}
 		else if (drawMode == DrawFill)// || altBehaviour)
 		{
 			if (!decoBrush)
-				activeBrush->RenderFill(g, finalCurrentMouse);
+				activeBrush->RenderFill(g, cellToFrame(finalCurrentMouse));
 		}
 		if (drawMode == DrawPoints || drawMode==DrawLine || (drawMode == DrawRect && !isMouseDown))
 		{
 			if (wallBrush)
 			{
-				ui::Point finalBrushRadius = c->NormaliseBlockCoord(activeBrush->GetRadius());
-				auto topLeft     = finalCurrentMouse - finalBrushRadius;
-				auto bottomRight = finalCurrentMouse + finalBrushRadius + Vec2{ CELL - 1, CELL - 1 };
+				ui::Point cellBrushRadius = c->NormaliseBlockCoord(brushRadiusScaled ? savedBrushRadius : activeBrush->GetRadius());
+				ui::Point frameBrushRadius = viewZoomed
+					? ui::Point(int(cellBrushRadius.X * viewZoom), int(cellBrushRadius.Y * viewZoom))
+					: cellBrushRadius;
+				auto frameMouse  = cellToFrame(finalCurrentMouse);
+				int blockExtent  = viewZoomed ? int(CELL * viewZoom) - 1 : CELL - 1;
+				auto topLeft     = frameMouse - frameBrushRadius;
+				auto bottomRight = frameMouse + frameBrushRadius + Vec2{ blockExtent, blockExtent };
 				g->XorLine({     topLeft.X,     topLeft.Y     }, { bottomRight.X,     topLeft.Y     });
 				g->XorLine({     topLeft.X, bottomRight.Y     }, { bottomRight.X, bottomRight.Y     });
 				g->XorLine({     topLeft.X,     topLeft.Y + 1 }, {     topLeft.X, bottomRight.Y - 1 }); // offset by 1 so the corners don't get xor'd twice
@@ -2326,9 +2399,12 @@ void GameView::OnDraw()
 			}
 			else
 			{
-				activeBrush->RenderPoint(g, finalCurrentMouse);
+				activeBrush->RenderPoint(g, cellToFrame(finalCurrentMouse));
 			}
 		}
+
+		if (brushRadiusScaled)
+			scalableBrush->SetRadius(savedBrushRadius);
 	}
 
 	if(selectMode!=SelectNone)
@@ -2338,8 +2414,22 @@ void GameView::OnDraw()
 			if(placeSaveThumb && selectPoint2.X!=-1)
 			{
 				auto rect = RectSized(PlaceSavePos() * CELL, placeSaveThumb->Size());
-				g->BlendImage(placeSaveThumb->Data(), 0x80, rect);
-				g->XorDottedRect(rect);
+				if (viewZoomed)
+				{
+					// [port v100.2.1] The ghost's outline follows the
+					// view; the thumbnail itself is cell-scale pixels
+					// and BlendImage cannot scale it, so zoomed it is
+					// not drawn — an unscaled thumbnail would misstate
+					// the stamp's footprint.
+					auto framePos = cellToFrame(rect.pos);
+					auto frameFar = cellToFrame(rect.pos + rect.size);
+					g->XorDottedRect(RectSized(framePos, frameFar - framePos));
+				}
+				else
+				{
+					g->BlendImage(placeSaveThumb->Data(), 0x80, rect);
+					g->XorDottedRect(rect);
+				}
 			}
 		}
 		else
@@ -2360,13 +2450,22 @@ void GameView::OnDraw()
 				if(y2>YRES-1)
 					y2 = YRES-1;
 
-				g->BlendFilledRect(RectSized(Vec2{ 0, 0 }, Vec2{ XRES, y1 }), 0x000000_rgb .WithAlpha(100));
-				g->BlendFilledRect(RectSized(Vec2{ 0, y2+1 }, Vec2{ XRES, YRES-y2-1 }), 0x000000_rgb .WithAlpha(100));
+				// [port v100.2.1] The dimming and the outline are
+				// drawn in frame space; the selection itself is in
+				// sim cells, converted through the view (identity at
+				// zoom 1, so the classic overlay is unchanged there).
+				int fx1 = cellToFrame(ui::Point(x1, y1)).X;
+				int fy1 = cellToFrame(ui::Point(x1, y1)).Y;
+				int fx2 = cellToFrame(ui::Point(x2 + 1, y2 + 1)).X - 1;
+				int fy2 = cellToFrame(ui::Point(x2 + 1, y2 + 1)).Y - 1;
 
-				g->BlendFilledRect(RectSized(Vec2{ 0, y1 }, Vec2{ x1, (y2-y1)+1 }), 0x000000_rgb .WithAlpha(100));
-				g->BlendFilledRect(RectSized(Vec2{ x2+1, y1 }, Vec2{ XRES-x2-1, (y2-y1)+1 }), 0x000000_rgb .WithAlpha(100));
+				g->BlendFilledRect(RectSized(Vec2{ 0, 0 }, Vec2{ XRES, fy1 }), 0x000000_rgb .WithAlpha(100));
+				g->BlendFilledRect(RectSized(Vec2{ 0, fy2+1 }, Vec2{ XRES, YRES-fy2-1 }), 0x000000_rgb .WithAlpha(100));
 
-				g->XorDottedRect(RectBetween(Vec2{ x1, y1 }, Vec2{ x2, y2 }));
+				g->BlendFilledRect(RectSized(Vec2{ 0, fy1 }, Vec2{ fx1, (fy2-fy1)+1 }), 0x000000_rgb .WithAlpha(100));
+				g->BlendFilledRect(RectSized(Vec2{ fx2+1, fy1 }, Vec2{ XRES-fx2-1, (fy2-fy1)+1 }), 0x000000_rgb .WithAlpha(100));
+
+				g->XorDottedRect(RectBetween(Vec2{ fx1, fy1 }, Vec2{ fx2, fy2 }));
 			}
 		}
 	}
@@ -2763,6 +2862,13 @@ void GameView::OnDraw()
 		g->BlendFilledRect(RectSized(Vec2{ 0, 0 }, WINDOW), 0x000000_rgb .WithAlpha(introText>51?102:introText*2));
 		g->BlendText({ 16, 16 }, introTextMessage, 0xFFFFFF_rgb .WithAlpha(introText>51?255:introText*5));
 	}
+}
+
+ui::Point GameView::SnapAnchor(ui::Point point)
+{
+	if (c->GetGameModel()->GetViewZoom() > 1.0f)
+		return point;
+	return c->PointTranslate(point);
 }
 
 ui::Point GameView::lineSnapCoords(ui::Point point1, ui::Point point2)

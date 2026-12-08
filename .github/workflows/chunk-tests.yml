@@ -1,0 +1,28 @@
+name: Chunk world tests
+
+# [port] Headless checks for the chunked infinite world (v100.2.0,
+# docs/INFINITE-DESIGN.md section 11): chunk allocation and sleep/wake,
+# world save/load round-trips, seam handovers, heat and air at seams.
+# Standard free runner only, like the iOS build.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  chunk-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build g++ pkg-config \
+            libsdl2-dev libfftw3-dev libjsoncpp-dev libpng-dev \
+            zlib1g-dev libbz2-dev libcurl4-openssl-dev
+      - name: Configure (tests only, no game binary)
+        run: meson setup build-tests -Dbuild_powder=false -Dchunk_tests=true -Dlua=none -Dhttp=false
+      - name: Build and run chunk_tests
+        run: |
+          ninja -C build-tests chunk_tests
+          meson test -C build-tests --print-errorlogs

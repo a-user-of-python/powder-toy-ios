@@ -335,3 +335,78 @@ Changed in `src/PowderToySDL.cpp` (all inside `#ifdef TPT_IOS`):
   saves are untouched by this change; the zoom state is not saved
   anywhere. In portrait the zoom applies over the letterboxed base
   exactly as in landscape.
+
+## Port v100.2.0 — the infinite canvas (chunked world)
+
+The fixed 612×384 world becomes an unbounded grid of chunks. The full
+design, including the honest list of approximations, is
+`docs/INFINITE-DESIGN.md`; deviations found during implementation are
+recorded in its §12. In outline:
+
+- **New files** `src/simulation/ChunkWorld.h` / `ChunkWorld.cpp`: the
+  world owner. Each chunk is one classic screen (612×384 cells)
+  simulated by one upstream `Simulation` instance; a sparse map holds
+  chunks by integer chunk coordinates (world coordinates are int32
+  cell coordinates end to end, so positions stay exact at any
+  distance). Chunks allocate on write, are kept resident in an active
+  box around the camera (window + 8-neighbourhood, at most 4×4), sleep
+  as serialised `GameSave` snapshots after 600 idle ticks outside the
+  box, and are hard-capped at **16 resident chunks** (least-recently
+  active outside the box is force-slept; counters and console lines
+  surface this, and the debug HUD shows resident/sleeping chunk counts,
+  total particles and the camera position). One empty chunk instance
+  measures ≈ 24 MB (the 235,008-entry particle array alone is
+  12.6 MB), so the resident cap bounds world memory at ≈ 390 MB.
+- **One change inside the engine**: `src/simulation/Simulation.h`
+  gains inert members (`inChunkWorld`, `seamEscapes`) and
+  `Simulation::move()` gains a `[port]` branch. Reason, established by
+  probing the engine: upstream kills every particle that is in, or
+  whose move ends in, the outer 4-cell frame, every tick, in every
+  edge mode — so border handover by scanning can never see a live
+  particle. When a sim belongs to the chunked world, `move()` instead
+  clamps such a particle to the last interior cell and records a seam
+  escape; the world hands it into the neighbouring chunk (full state
+  preserved) right after the source chunk's tick. With
+  `inChunkWorld == false` the classic behaviour is byte-identical.
+  Heat crosses seams by pairwise equilibrium between the chunks'
+  facing living-surface cells; air (pressure, velocity, fan velocity,
+  ambient heat) crosses by pairwise averaging of the facing air
+  cells/rows — a convex relaxation that cannot overshoot. Newtonian
+  gravity stays per-chunk. Cross-seam interactions resolve up to one
+  tick late; origin-region behaviour parity is approximate, never
+  bit-parity.
+- **Game integration** (`GameModel`, `GameController`, `GameView`):
+  `GameModel` owns the `ChunkWorld`; its `sim` pointer is the *focus*
+  chunk (the one containing the camera centre) that undo, Lua, signs
+  and the HUD sample see. A full-frame update ticks the whole world;
+  partial updates (particle debugger, Lua `updateUpTo`) keep the
+  classic focus-chunk path. Tools route per point: strokes are
+  replayed into every chunk they intersect in local coordinates
+  (the engine bounds-checks every brush point), flood fill stays
+  inside one chunk, stamps land split across the chunks they cover.
+  The view composites every visible chunk into the frame (the camera
+  not exactly on the origin chunk is the trigger; the origin view
+  keeps the classic single-sim render path). Threaded rendering is
+  disabled once the world has more than one chunk. Camera travel:
+  two-finger drag at zoom 1 moves the world camera (content follows
+  the fingers; at zoom > 1 the drag keeps panning the zoomed view),
+  and Shift+arrow keys step the camera on a hardware keyboard.
+- **Saves**: world saves are a new container format (magic `TPTW`,
+  `.ptw` extension): camera, tick count, and per chunk its key plus
+  that chunk's own OPS serialisation. Standard `.cps`/`.stm` saves
+  cannot represent the world; opening one starts a fresh world and
+  imports it into the origin chunk. The local save dialog writes
+  `.ptw` for world saves; the save-file plumbing (`SaveFile`,
+  `Client::LoadSaveFile`, `LocalSaveActivity`) carries the raw world
+  bytes alongside the focus chunk's `GameSave` (which still feeds
+  thumbnails). Overwriting a `.ptw` writes the world container, not a
+  single-chunk save.
+- **Tests**: new `tests/chunk_tests.cpp` (Meson option
+  `chunk_tests`, default off) — headless checks for chunk
+  allocation/sleep/wake, exact multi-chunk world save/load
+  round-trips, particle handovers through the full tick path with
+  the count conserved, cross-seam heat conduction, air relaxation
+  stability over 200 ticks, and a lone-origin-chunk regression. A new
+  Linux CI workflow (`.github/workflows/chunk-tests.yml`, standard
+  free runner) builds and runs them; the iOS workflow remains the
+  whole-game compile gate.

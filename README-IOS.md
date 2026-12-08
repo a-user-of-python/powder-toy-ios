@@ -55,7 +55,7 @@ onto it as follows:
 | Two-finger tap | Right click (draws with the secondary element — the eraser by default) |
 | Two-finger double tap | Resets the view to full size (undoes any pinch zoom and pan) |
 | Pinch / spread two fingers in the simulation area | Zooms the view in/out (1×–8×), centred on the pinch midpoint — the cells under your fingers stay under your fingers |
-| Drag with two fingers in the simulation area | Pans the zoomed view |
+| Drag with two fingers in the simulation area | Pans the zoomed view; at full view (zoom 1) it travels the infinite world instead — the world follows your fingers |
 | Pinch / drag with two fingers outside the simulation area | Mouse wheel: scrolls the panel or menu under your fingers |
 
 **Zooming the view.** Pinching in the simulation area zooms the whole
@@ -73,6 +73,29 @@ own brush menu, or by the optional Pencil pressure setting below.
 While you draw, the game's zoom window (magnifier) appears and follows
 your finger so you can see the cells you are placing; it hides again when
 you lift your finger, unless you turned it on yourself.
+
+## The infinite world (port v100.2.0)
+
+The world is no longer one 612×384 screen. It is an unbounded grid of
+screens ("chunks"); the classic screen is the chunk at the origin, and
+everything you build there behaves as it always did. Travel by dragging
+with two fingers at full view (or Shift+arrow keys on a hardware
+keyboard): new chunks appear as you arrive, particles, fire, heat and
+air cross the borders between chunks, and chunks far behind you fall
+asleep and stop simulating until you come back. There are honest
+limits, surfaced rather than hidden: at most 16 chunks are awake at
+once (the ones around you), a sleeping chunk is frozen exactly as you
+left it, effects that cross a border resolve up to one tick later than
+they would inside one screen, air crosses borders by gradual
+equalisation rather than one global airflow, and Newtonian gravity
+only pulls within each chunk. The debug HUD (D key / debug mode) shows
+how many chunks are awake or asleep, the total particle count and your
+camera position.
+
+World saves use a new file format (`.ptw`) that stores every chunk;
+the desktop `.cps` format cannot describe an endless world. Opening a
+desktop save still works: it starts a fresh world with that save in
+the origin chunk. Saving from the local save dialog writes `.ptw`.
 
 ## Apple Pencil
 
@@ -114,6 +137,9 @@ are visible in the iOS Files app.
 
 ## What is different from desktop
 
+- **The world is endless** (see *The infinite world* above) and world
+  saves use the new `.ptw` format; desktop `.cps` saves import into
+  the origin chunk.
 - **No online features**: this build is configured without HTTP, so the
   online save browser, accounts and comments are unavailable. Local
   saves and the full simulation work as on desktop.

@@ -599,6 +599,37 @@ if get_option('build_powder')
 	clang_tidy_sources += powder_files
 endif
 
+if get_option('chunk_tests')
+	# [port] Headless checks for the chunked infinite world (v100.2.0,
+	# docs/INFINITE-DESIGN.md section 11). Links the simulation and common
+	# static libraries plus GameSave (which lives in the client sources,
+	# not in a static library).
+	chunk_tests_exe = executable(
+		'chunk_tests',
+		# GameSave, Renderer and the FFT gravity backend live outside the
+		# static libraries (in the powder/render file lists), so they are
+		# named here directly; everything else comes from the sta libs.
+		sources: files(
+			'tests/chunk_tests.cpp',
+			'src/client/GameSave.cpp',
+			'src/client/User.cpp',
+			'src/graphics/Renderer.cpp',
+			'src/prefs/Prefs.cpp',
+			'src/simulation/gravity/Fft.cpp',
+		),
+		include_directories: project_inc,
+		cpp_args: project_cpp_args,
+		dependencies: project_deps + [
+			threads_dep,
+			fftw_dep,
+			sta_libs['common'],
+			sta_libs['simulation'],
+		],
+		override_options: target_options,
+	)
+	test('chunk_tests', chunk_tests_exe, timeout: 300)
+endif
+
 if get_option('build_render')
 	if host_platform in [ 'android', 'emscripten' ]
 		error('render does not target @0@'.format(host_platform))

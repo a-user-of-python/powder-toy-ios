@@ -122,6 +122,11 @@ public:
 	void CopyRegion(ui::Point point1, ui::Point point2);
 	void CutRegion(ui::Point point1, ui::Point point2);
 	void Update();
+	// [port] Chunked world (v100.2.0): access for the view/touch layer and
+	// camera travel in whole cells (multiples of 64 per key press).
+	GameModel *GetGameModel() { return gameModel; }
+	void ShiftWorldCameraCells(int dx, int dy);
+	void PanWorldCamera(int dxCells, int dyCells);
 	bool GetPaused() const;
 	void SetPaused(bool pauseState);
 	void SetPaused();

@@ -3,6 +3,7 @@
 #include "client/User.h"
 #include "gui/interface/Point.h"
 #include "graphics/RendererSettings.h"
+#include "simulation/ChunkWorld.h"
 #include "simulation/CustomGOLData.h"
 #include "simulation/SimulationSettings.h"
 #include "simulation/FrameTime.h"
@@ -68,7 +69,13 @@ private:
 	void DeselectTool(ByteString identifier);
 	void InitTools();
 
-	std::unique_ptr<Simulation> sim;
+	// [port] Chunked infinite world (v100.2.0, docs/INFINITE-DESIGN.md):
+	// the world owns every chunk simulation; `sim` is a non-owning pointer
+	// to the focus chunk's simulation (the chunk containing the camera
+	// window's centre), refreshed by RefreshFocusSim().
+	ChunkWorld world;
+	Simulation *sim = nullptr;
+	Vec2<int> worldCam = { 0, 0 }; // world cell coords of the frame's top-left cell
 	bool paused = false;
 	int queuedFrames = 0;
 	Renderer * ren;
@@ -332,6 +339,21 @@ public:
 	void UpdateUpTo(int upTo);
 	void BeforeSim();
 	void AfterSim();
+
+	// [port] Chunked world API (v100.2.0).
+	ChunkWorld &GetWorld() { return world; }
+	Vec2<int> GetWorldOrigin() const { return worldCam; }
+	void SetWorldOrigin(Vec2<int> newOrigin);
+	void ShiftWorldOrigin(Vec2<int> delta) { SetWorldOrigin(worldCam + delta); }
+	// Re-point `sim` at the focus chunk for the current camera and notify
+	// observers if it changed. Also keeps the active box resident.
+	void RefreshFocusSim();
+	// One full world tick (all resident chunks + seams + residency).
+	void TickWorld();
+	// Reset to a single empty origin chunk; camera returns to the origin.
+	void ResetWorld();
+	std::vector<char> SerialiseWorld();
+	bool LoadWorldData(const std::vector<char> &data);
 
 	GameView *GetView() const
 	{

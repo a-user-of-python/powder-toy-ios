@@ -20,7 +20,15 @@ const GameSave *SaveFile::LazyGetGameSave() // non-owning
 			std::vector<char> data;
 			if (Platform::ReadFile(data, filename))
 			{
-				gameSave = std::make_unique<GameSave>(std::move(data));
+				// [port] TPTW world containers are not GameSaves.
+				if (data.size() >= 4 && data[0] == 'T' && data[1] == 'P' && data[2] == 'T' && data[3] == 'W')
+				{
+					worldData = std::move(data);
+				}
+				else
+				{
+					gameSave = std::make_unique<GameSave>(std::move(data));
+				}
 			}
 			else
 			{

@@ -1,6 +1,7 @@
 #pragma once
 #include "common/String.h"
 #include <memory>
+#include <vector>
 
 class GameSave;
 
@@ -20,7 +21,14 @@ public:
 	void SetLoadingError(String error);
 
 	void LazyUnload();
+
+	// [port] Chunked world saves (.ptw) are not GameSaves; the raw TPTW
+	// container bytes ride on the SaveFile instead (v100.2.0).
+	bool HasWorldData() const { return !worldData.empty(); }
+	const std::vector<char> &GetWorldData() const { return worldData; }
+	void SetWorldData(std::vector<char> newWorldData) { worldData = std::move(newWorldData); }
 private:
+	std::vector<char> worldData;
 	std::unique_ptr<GameSave> gameSave;
 	ByteString filename;
 	String displayName;

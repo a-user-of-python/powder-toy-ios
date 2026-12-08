@@ -1553,6 +1553,26 @@ bool Simulation::move(int i, int x, int y, float nxf, float nyf)
 		// kill_part if particle is out of bounds
 		if (nx < CELL || nx >= XRES - CELL || ny < CELL || ny >= YRES - CELL)
 		{
+			if (inChunkWorld)
+			{
+				// [port] Chunked world (v100.2.0): the particle is
+				// leaving this chunk, not the world. Clamp it to the
+				// last interior cell, register it there, and record a
+				// seam escape; the ChunkWorld moves it into the
+				// neighbouring chunk right after this tick.
+				int dx = (nx >= XRES - CELL) ? 1 : (nx < CELL ? -1 : 0);
+				int dy = (ny >= YRES - CELL) ? 1 : (ny < CELL ? -1 : 0);
+				parts[i].x = std::clamp(parts[i].x, CELL - 0.49f, XRES - CELL - 0.51f);
+				parts[i].y = std::clamp(parts[i].y, CELL - 0.49f, YRES - CELL - 0.51f);
+				nx = int(parts[i].x + 0.5f);
+				ny = int(parts[i].y + 0.5f);
+				if (elements[t].Properties & TYPE_ENERGY)
+					photons[ny][nx] = PMAP(i, t);
+				else if (t)
+					pmap[ny][nx] = PMAP(i, t);
+				seamEscapes.push_back({ i, dx, dy });
+				return true;
+			}
 			kill_part(i);
 			return false;
 		}

@@ -308,6 +308,28 @@ static void TouchViewPanBy(float dNx, float dNy)
 	TouchClampViewPan();
 }
 
+// [port] World travel at zoom 1 (v100.2.0): the same two-finger drag
+// moves the chunked world's camera, content following the fingers.
+// Sub-cell motion accumulates so slow drags still travel.
+static float touchWorldPanRemX = 0.0f, touchWorldPanRemY = 0.0f;
+static void TouchWorldPanBy(float dNx, float dNy)
+{
+	if (!touchBaseValid || touchViewZoom > 1.0f)
+	{
+		return;
+	}
+	touchWorldPanRemX -= dNx * float(touchBaseOutW) / touchBaseScaleX;
+	touchWorldPanRemY -= dNy * float(touchBaseOutH) / touchBaseScaleY;
+	int dx = int(touchWorldPanRemX);
+	int dy = int(touchWorldPanRemY);
+	if (dx || dy)
+	{
+		touchWorldPanRemX -= float(dx);
+		touchWorldPanRemY -= float(dy);
+		GameController::Ref().PanWorldCamera(dx, dy);
+	}
+}
+
 static void TouchViewReset()
 {
 	touchViewZoom = 1.0f;
@@ -786,7 +808,10 @@ void SDLSetScreen()
 //                       the pinch no longer resizes the brush; brush
 //                       size is set in the game's own brush menu.
 //   two-finger drag in the simulation area
-//                    -> pan the zoomed view
+//                    -> pan the zoomed view; at zoom 1 there is no view
+//                       pan, so the drag travels the chunked world
+//                       camera instead (port v100.2.0): the world
+//                       content follows the fingers
 //   pinch / two-finger drag starting outside the simulation area
 //                    -> mouse wheel at the midpoint, as before (scrolls
 //                       panels and menus; the view does not move)
@@ -1148,6 +1173,7 @@ namespace
 					TouchViewZoomAt(touchViewZoom * dist / touchState.gestureLastDistF, midNx, midNy);
 				}
 				TouchViewPanBy(midNx - touchState.gestureLastMidNx, midNy - touchState.gestureLastMidNy);
+				TouchWorldPanBy(midNx - touchState.gestureLastMidNx, midNy - touchState.gestureLastMidNy);
 				if (touchState.gestureStartDist > 0.0f)
 				{
 					float drift = std::fabs(dist / touchState.gestureStartDist - 1.0f);

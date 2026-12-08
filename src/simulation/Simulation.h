@@ -152,6 +152,21 @@ public:
 	unsigned int pmap_count[YRES][XRES];
 
 	int edgeMode = EDGE_VOID;
+	// [port] Chunked world support (v100.2.0, docs/INFINITE-DESIGN.md):
+	// when inChunkWorld is set, Simulation::move() does not kill a
+	// particle whose move ends in the outer CELL frame (the classic
+	// behaviour); it clamps the particle to the last interior cell and
+	// records a SeamEscape instead, which the owning ChunkWorld drains
+	// into the neighbouring chunk right after this sim's tick. Inert
+	// (and the classic behaviour fully preserved) when false.
+	bool inChunkWorld = false;
+	struct SeamEscape
+	{
+		int id;
+		int dx;
+		int dy;
+	};
+	std::vector<SeamEscape> seamEscapes;
 	int gravityMode = GRAV_VERTICAL;
 	float customGravityX = 0;
 	float customGravityY = 0;

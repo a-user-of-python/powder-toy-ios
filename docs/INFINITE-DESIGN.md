@@ -8,7 +8,8 @@ this file, in the open, rather than silently absorbed.
 
 The fixed 612×384 world is replaced by an unbounded grid of **chunks**.
 Each chunk is one classic screen: 612×384 cells (153×96 air cells), simulated
-by one completely unmodified upstream `Simulation` instance. A sparse hash
+by one upstream `Simulation` instance (unmodified except for the single
+`[port]` seam-escape branch in `Simulation::move()`, §5.1). A sparse hash
 map keyed by chunk coordinates holds the chunks that exist. The player starts
 in the chunk at the origin — the classic screen, behaving as it always has —
 and can travel in any direction without limit. New chunks are created empty
@@ -105,35 +106,59 @@ crossing mechanism is explicit:
 ### 5.1 Particles (pmap) and photons (photons)
 
 Element movement code inside a chunk sees the chunk's own arrays, so a
-particle cannot walk itself across a border mid-update. Instead, after
-each chunk ticks, the world scans the chunk's 1-cell border frame:
+particle cannot walk itself across a border mid-update. The crossing is
+hooked at the one place the engine itself decides a particle leaves the
+grid — a fact established during implementation, correcting this note's
+original assumption: **the classic engine kills every particle that is
+in, or whose move ends in, the outer CELL-wide (4-cell) frame, on every
+tick, in every edge mode** (`SimulationImpl::UpdateParticles`' "kill a
+particle off screen" check, and the matching check in
+`Simulation::move()`). Particles never rest in the border frame for a
+post-tick scan to find. The shipped mechanism is therefore:
 
-- A particle sitting in a border cell whose velocity (or photon velocity)
-  carries it out of the chunk is **handed over**: it is removed here and
-  recreated in the neighbour chunk at the wrapped local position with its
-  full particle state (type, temperature, velocity, life, ctype, tmp
-  fields, decoration colour) preserved, registered in the neighbour's pmap
-  (or photons map, for photons) exactly as `Simulation::Load` registers
-  loaded particles.
-- If the neighbour chunk is absent, it is allocated (matter has arrived).
-  If the neighbour is full (235,008 particles), the particle stays where
-  it is and the refusal is counted (§7) — matter is never silently deleted
-  by a handover.
-- Known limit: a photon moving many cells per tick can be consumed by the
-  chunk's own edge handling inside its update before the border scan sees
-  it. Fast photons may therefore die at a seam that a slower one would
-  cross. Recorded in §9.
+- `Simulation::move()` carries a chunk-world branch (the port's one
+  change inside the engine's movement code, marked `[port]`): when the
+  owning sim belongs to the chunked world and a move would end in the
+  frame, the particle is **not** killed. It is clamped to the last
+  interior cell, registered there, and recorded as a *seam escape* with
+  its outward direction. Right after that chunk's tick, the world drains
+  the escapes: each escaped particle is **handed over** — removed here
+  and recreated in the neighbour chunk at the neighbour's first interior
+  cell (the cells where particles can live), with its full particle
+  state (type, temperature, velocity, life, ctype, tmp fields,
+  decoration colour) preserved and registered in the neighbour's pmap
+  (or photons map, for energy particles). Stickmen and fighters never
+  migrate; they stay clamped at the seam's interior edge.
+- A slower path covers particles that find themselves in the frame by
+  other means (element reactions, direct position writes): before each
+  tick round, the world scans the whole frame band, and a frame particle
+  still moving outward is handed over the same way. A frame particle
+  that is *not* moving outward dies in the frame during the tick,
+  exactly as it would at the edge of the classic fixed world.
+- If the neighbour chunk is absent, it is allocated (matter has
+  arrived); if it is sleeping, it is woken. If the neighbour is full
+  (235,008 particles) or the target cell is occupied, the particle stays
+  where it is and the refusal is counted (§7) — matter is never silently
+  deleted by a handover.
+- Known limit: the escape is recorded when a move *ends* in the frame.
+  A particle whose step is stopped short of the frame by an obstacle
+  behaves exactly as it would inside one chunk (it piles against the
+  obstacle, which may itself be frame-side content with the classic
+  frame lifetime). Crossings also resolve up to one tick late (§4).
 
 ### 5.2 Heat
 
 Conductive contact between two particles on opposite sides of a seam
 cannot happen inside either chunk's update. The world performs it instead:
-after each tick, for every pair of facing border cells across a seam, if
-both hold particles, their temperatures are moved toward each other by the
-same conduction step the engine applies between adjacent particles. The
-ambient-heat grid (`hv`) is seam-relaxed like air (§5.3). A fire burning
-against a border therefore heats — and can ignite — fuel on the other
-side; the ignition test in the verification suite exercises exactly this.
+after each tick, for every pair of facing *living-surface* cells across a
+seam — the last interior column of one chunk (XRES−CELL−1) and the first
+interior column of the next (CELL), since the frame cells between them
+cannot hold live particles (§5.1) — if both hold particles, their
+temperatures are set to the same heat-capacity-weighted equilibrium the
+engine computes between adjacent particles. The ambient-heat grid (`hv`)
+is seam-relaxed like air (§5.3). Heat therefore flows across seams, and
+fuel on the far side is heated by the engine's own rules from there; the
+verification suite asserts the cross-seam temperature movement directly.
 
 ### 5.3 Air: pressure and velocity (pv, vx, vy, fvx, fvy) and ambient heat
 
@@ -179,12 +204,14 @@ seam lands in both chunks.
 
 Nothing — that is the point. The classic `edgeMode` (void / wrap / solid)
 described what the border of the world did. In the chunked world there is
-no world border; per-chunk internal edge handling is superseded by §5.1
-handover wherever a neighbour exists or can be allocated. `edgeMode`
-survives as a stored setting but has no effect in the chunked world; the
-one visible consequence is at a *sleeping* frontier: matter reaching the
-border of the known world allocates the next chunk rather than meeting an
-edge, so even the frontier is soft.
+no world border: the engine's frame handling (which is in fact
+edge-mode-independent — the frame kills in every mode) is intercepted by
+the §5.1 escape mechanism wherever a neighbour exists or can be
+allocated, and chunk simulations keep the default `EDGE_VOID` setting.
+`edgeMode` survives as a stored setting but has no effect in the chunked
+world; the one visible consequence is at a *sleeping* frontier: matter
+reaching the border of the known world allocates the next chunk rather
+than meeting an edge, so even the frontier is soft.
 
 ## 6. Positioned entities
 
@@ -250,8 +277,9 @@ draws from a simulation — therefore appear for every visible chunk.
 Renderer accumulation state (fire glow, persistent display modes,
 gravitational lensing) is shared across the per-chunk passes, so those
 display modes are approximate across seams; the plain display modes are
-exact. Threaded rendering is disabled in the chunked world (the renderer
-thread holds one simulation; the composite pass runs on the main thread).
+exact. Threaded rendering is disabled once the world has more than one
+chunk (the renderer thread holds one simulation; the composite pass runs
+on the main thread).
 
 ## 9. Approximations vs the fixed-grid engine (the honest list)
 
@@ -283,10 +311,11 @@ thread holds one simulation; the composite pass runs on the main thread).
   saves are written with the extension **`.ptw`**.
 - **Desktop saves cannot represent an infinite world** and are not
   extended. Instead, **import-at-origin is implemented**: loading a
-  standard `.cps` / `.stm` places its contents into the origin chunk
-  (cleared first) at block offset (0, 0), using the existing
-  `Simulation::Load`. Everything outside the origin chunk is untouched;
-  saving afterwards writes the world format.
+  standard `.cps` / `.stm` starts a fresh world (opening a save
+  replaces the current scene, as in the classic game) and places its
+  contents into the origin chunk at block offset (0, 0), using the
+  existing `Simulation::Load`. Saving afterwards writes the world
+  format.
 - Loading a `.ptw` rebuilds the chunk map; chunks load as sleeping
   snapshots except the active box around the saved camera, which wakes.
 
@@ -296,22 +325,58 @@ A headless test program (`chunk_tests`, built from the simulation library
 plus the world code, run on a Linux CI job and locally) checks:
 
 1. chunk allocate / sleep / wake round-trip preserves contents;
-2. world save → load round-trip of a scene spanning three chunks
-   (particles, walls, pressure) is exact;
+2. world save → load round-trip of a scene spanning three chunks is
+   exact for particles (type, cell, temperature, compared as sorted
+   multisets per chunk); walls, pressure and ambient heat ride the same
+   per-chunk OPS serialisation but are not separately fingerprinted;
 3. a particle with velocity toward a seam crosses into the neighbour
-   chunk, and total particle count across both chunks is conserved;
-4. heat crosses a seam: fuel on the far side of a border ignites from a
-   fire on the near side (plus an exact check of the border temperature
-   exchange step);
-5. air coupling: a pressurised chunk leaks pressure into its neighbour
-   across the seam, and after 200 ticks every pressure value in both
-   chunks is finite and bounded;
-6. origin regression: a lone origin chunk runs a classic scene (sand
-   falls and piles) unchanged.
+   chunk, and total particle count across both chunks is conserved —
+   checked both by calling the handover directly and through the full
+   tick path (the seam-escape mechanism of §5.1);
+4. heat crosses a seam: the conduction step moves the facing
+   living-surface particles' temperatures toward their equilibrium
+   (hot side cools, cold side warms, gap closes);
+5. air coupling: one relaxation pass moves pressure across a seam
+   (asserted directly), and a pressurised chunk ticked 200 times next
+   to an empty one keeps every pressure value in both chunks finite
+   and bounded;
+6. origin regression: in a lone origin chunk, sand falls and its count
+   is conserved.
 
 The iOS CI job remains the compile gate for the whole game, integration
 code included.
 
 ## 12. Deviations from this note
 
-(Recorded during implementation; empty at first commit.)
+Recorded during implementation (port v100.2.0):
+
+1. **The engine is not quite unmodified, and the handover is not a
+   post-tick border scan.** This note originally assumed particles rest
+   in border cells and can be scanned after each tick. The upstream
+   engine in fact kills every particle in — or moving into — the outer
+   CELL-wide frame, every tick, in every edge mode (§5.1). The shipped
+   mechanism therefore hooks `Simulation::move()` (one `[port]` branch,
+   inert unless the sim belongs to the world) to record seam escapes,
+   drained by the world immediately after the source chunk's tick, plus
+   a pre-tick rescue scan of the frame band. §5.1 and §1 were rewritten
+   to describe the shipped mechanism.
+2. **Heat conduction pairs living-surface cells, not border cells**
+   (frame cells cannot hold live particles): column XRES−CELL−1 with
+   column CELL (§5.2).
+3. **Looking allocates.** §3 said merely looking at empty space does
+   not allocate; the shipped `SetActiveBox` allocates empty chunks for
+   the camera window itself (at most 2×2) so the composited view is
+   always complete. Absent *neighbour* chunks still stay absent until
+   written to, and empty window chunks are dropped again once idle and
+   out of the box.
+4. **Verification scope.** The suite asserts cross-seam heat
+   *conduction*, not a full fuel-ignition scenario, and fingerprints
+   particles (not walls/pressure) in the save round-trip (§11).
+5. **Undo/redo covers the focus chunk only** (it is upstream's
+   per-simulation snapshot machinery, unchanged), as §9 anticipated;
+   stamps stamp across seams per intersecting chunk, while the
+   stamp *capture* (copy/cut region) reads the focus chunk only.
+6. **Lua graphics handlers** (`sim graphics` events drawn in
+   `BeforeSimDraw`) draw against the focus chunk; in a multi-chunk
+   view their output can be overdrawn by the compositing of the other
+   chunks. Lua simulation access remains focus-chunk (§7).

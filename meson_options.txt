@@ -300,3 +300,9 @@ option(
 	value: false,
 	description: 'Run clang-tidy to lint programming issues'
 )
+option(
+	'chunk_tests',
+	type: 'boolean',
+	value: false,
+	description: 'Build the headless chunked-world tests (tests/chunk_tests.cpp)'
+)

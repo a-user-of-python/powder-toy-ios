@@ -93,6 +93,8 @@ private:
 	ui::Point currentPoint, lastPoint;
 	GameController * c;
 	Renderer *ren = nullptr;
+	// [port] Scratch frame for chunked-world compositing (v100.2.0).
+	RendererFrame worldComposite;
 	RendererSettings *rendererSettings = nullptr;
 	bool wantFrame = false;
 	Simulation *sim = nullptr;

@@ -2160,6 +2160,60 @@ void GameView::SetSaveButtonTooltips()
 
 void GameView::RenderSimulation(const RenderableSimulation &sim, bool handleEvents)
 {
+	// [port] Chunked world compositing (v100.2.0, docs/INFINITE-DESIGN.md
+	// section 8): when the camera window is not exactly the origin chunk,
+	// render each visible chunk on its own and composite the window.
+	// The classic single-chunk path below is untouched for the origin.
+	auto *model = c->GetGameModel();
+	auto cam = model->GetWorldOrigin();
+	bool originView = cam.X == 0 && cam.Y == 0;
+	if (!originView)
+	{
+		auto &world = model->GetWorld();
+		auto c0 = ChunkWorld::ChunkOf(cam.X, cam.Y);
+		auto c1 = ChunkWorld::ChunkOf(cam.X + XRES - 1, cam.Y + YRES - 1);
+		std::fill(worldComposite.Base.begin(), worldComposite.Base.end(), 0);
+		if (handleEvents)
+		{
+			ren->sim = &sim;
+			c->BeforeSimDraw();
+		}
+		for (int cy = c0.second; cy <= c1.second; cy++)
+		{
+			for (int cx = c0.first; cx <= c1.first; cx++)
+			{
+				auto *chunkSim = world.ResidentSim(cx, cy);
+				if (!chunkSim)
+				{
+					continue;
+				}
+				ren->sim = chunkSim;
+				ren->Clear();
+				ren->RenderBackground();
+				{
+					auto &sd = SimulationData::Ref();
+					std::unique_lock lk(sd.elementGraphicsMx);
+					ren->RenderSimulation();
+				}
+				// Intersect the chunk's frame rect with the window.
+				auto chunkFramePos = ChunkWorld::ChunkOrigin(cx, cy) - cam;
+				auto srcRect = RectSized(chunkFramePos, { XRES, YRES }) & RectSized({ 0, 0 }, { XRES, YRES });
+				if (srcRect.size.X > 0 && srcRect.size.Y > 0)
+				{
+					auto chunkLocal = srcRect.pos - chunkFramePos;
+					for (int y = 0; y < srcRect.size.Y; y++)
+					{
+						auto srcIt = ren->GetVideo().RowIterator({ chunkLocal.X, chunkLocal.Y + y });
+						auto dstIt = worldComposite.RowIterator({ srcRect.pos.X, srcRect.pos.Y + y });
+						std::copy_n(srcIt, srcRect.size.X, dstIt);
+					}
+				}
+			}
+		}
+		ren->BlitFrom(worldComposite, RectSized({ 0, 0 }, { XRES, YRES }), { 0, 0 });
+		ren->sim = nullptr;
+		return;
+	}
 	ren->sim = &sim;
 	ren->Clear();
 	ren->RenderBackground();
@@ -2577,6 +2631,16 @@ void GameView::OnDraw()
 				fpsInfo << " Parts: " << rendererStats.foundParticles << "/" << sample.NumParts;
 			else
 				fpsInfo << " Parts: " << sample.NumParts;
+			// [port] Chunked world budgets, surfaced honestly (v100.2.0):
+			// resident/sleeping chunks, total particles, camera position.
+			{
+				auto *model = c->GetGameModel();
+				auto &diag = model->GetWorld().GetDiagnostics();
+				auto camPos = model->GetWorldOrigin();
+				fpsInfo << "\nWorld: " << diag.residentChunks << " chunks resident, "
+				        << diag.sleepingChunks << " asleep, " << diag.totalParticles
+				        << " parts, cam (" << camPos.X << ", " << camPos.Y << ")";
+			}
 		}
 		if ((std::holds_alternative<HdispLimitAuto>(rendererSettings->wantHdispLimitMin) ||
 		     std::holds_alternative<HdispLimitAuto>(rendererSettings->wantHdispLimitMax)) && rendererStats.hdispLimitValid)

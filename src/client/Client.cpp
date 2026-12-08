@@ -445,7 +445,15 @@ std::unique_ptr<SaveFile> Client::LoadSaveFile(ByteString filename)
 			std::vector<char> data;
 			if (Platform::ReadFile(data, filename))
 			{
-				file->SetGameSave(std::make_unique<GameSave>(std::move(data)));
+				// [port] TPTW world containers are not GameSaves (v100.2.0).
+				if (data.size() >= 4 && data[0] == 'T' && data[1] == 'P' && data[2] == 'T' && data[3] == 'W')
+				{
+					file->SetWorldData(std::move(data));
+				}
+				else
+				{
+					file->SetGameSave(std::make_unique<GameSave>(std::move(data)));
+				}
 			}
 			else
 			{

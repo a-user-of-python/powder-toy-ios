@@ -82,7 +82,8 @@ void LocalSaveActivity::Save()
 	}
 	else if (filenameField->GetText().length())
 	{
-		ByteString finalFilename = ByteString::Build(LOCAL_SAVE_DIR, PATH_SEP_CHAR, filenameField->GetText().ToUtf8(), ".cps");
+		// [port] Chunked world saves use the .ptw extension (v100.2.0).
+		ByteString finalFilename = ByteString::Build(LOCAL_SAVE_DIR, PATH_SEP_CHAR, filenameField->GetText().ToUtf8(), save->HasWorldData() ? ".ptw" : ".cps");
 		save->SetDisplayName(filenameField->GetText());
 		save->SetFileName(finalFilename);
 		if (Platform::FileExists(finalFilename))
@@ -112,6 +113,24 @@ void LocalSaveActivity::saveWrite(ByteString finalFilename)
 	localSaveInfo["title"] = finalFilename;
 	localSaveInfo["date"] = (Json::Value::UInt64)time(nullptr);
 	Client::Ref().SaveAuthorInfo(&localSaveInfo);
+	// [port] World saves write the TPTW container bytes verbatim; the
+	// GameSave on the SaveFile only fed the thumbnail in that case.
+	if (save->HasWorldData())
+	{
+		if (!Platform::WriteFile(save->GetWorldData(), finalFilename))
+		{
+			new ErrorMessage("Error", "Unable to write save file.");
+		}
+		else
+		{
+			if (onSaved)
+			{
+				onSaved(std::move(save));
+			}
+			Exit();
+		}
+		return;
+	}
 	{
 		auto gameSave = save->TakeGameSave();
 		gameSave->authors = localSaveInfo;

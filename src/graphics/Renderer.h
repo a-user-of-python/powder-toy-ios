@@ -67,6 +67,9 @@ public:
 	void ApplySettings(const RendererSettings &newSettings);
 	void RenderSimulation();
 	void RenderBackground();
+	// [port] Copy a rectangle of pixels from another frame into this
+	// renderer's frame (chunked world compositing, v100.2.0).
+	void BlitFrom(const RendererFrame &src, Rect<int> srcRect, Vec2<int> dstPos);
 	void ApproximateAccumulation();
 	void ClearAccumulation();
 	void Clear();

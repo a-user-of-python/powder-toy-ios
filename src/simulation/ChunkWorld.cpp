@@ -1,0 +1,706 @@
+// [port] Chunked infinite world (port v100.2.0) — see ChunkWorld.h and
+// docs/INFINITE-DESIGN.md. This file is new in the port; upstream has no
+// equivalent. Everything here is a storage / activation / composition
+// layer around unmodified upstream Simulation instances.
+#include "ChunkWorld.h"
+#include "Simulation.h"
+#include "SimulationData.h"
+#include "ElementClasses.h"
+#include "Misc.h"
+#include "client/GameSave.h"
+#include <algorithm>
+#include <cstring>
+#include <iostream>
+#include <set>
+
+ChunkWorld::ChunkWorld() = default;
+ChunkWorld::~ChunkWorld() = default;
+
+void ChunkWorld::SetFrameTime(FrameTime *newFrameTime)
+{
+	frameTime = newFrameTime;
+	for (auto &[key, chunk] : chunks)
+		if (chunk.sim)
+			chunk.sim->frameTime = newFrameTime;
+}
+
+ChunkWorld::Chunk &ChunkWorld::CreateChunk(int cx, int cy)
+{
+	auto &chunk = chunks[Key(cx, cy)];
+	chunk.sim = Simulation::Factory();
+	chunk.sim->frameTime = frameTime;
+	chunk.sim->inChunkWorld = true;
+	chunk.snapshot.reset();
+	chunk.lastActiveTick = tickCount;
+	chunk.checksumValid = false;
+	return chunk;
+}
+
+void ChunkWorld::Reset()
+{
+	chunks.clear();
+	tickCount = 0;
+	diag = Diagnostics{};
+	CreateChunk(0, 0);
+}
+
+Simulation *ChunkWorld::ResidentSim(int cx, int cy)
+{
+	auto it = chunks.find(Key(cx, cy));
+	if (it == chunks.end() || !it->second.sim)
+		return nullptr;
+	return it->second.sim.get();
+}
+
+Simulation *ChunkWorld::WriteSim(int cx, int cy)
+{
+	auto it = chunks.find(Key(cx, cy));
+	if (it == chunks.end())
+		return CreateChunk(cx, cy).sim.get();
+	auto &chunk = it->second;
+	if (!chunk.sim)
+	{
+		// Wake from the sleeping snapshot.
+		chunk.sim = Simulation::Factory();
+		chunk.sim->frameTime = frameTime;
+		chunk.sim->inChunkWorld = true;
+		if (chunk.snapshot)
+		{
+			chunk.sim->Load(chunk.snapshot.get(), true, { 0, 0 });
+			chunk.snapshot.reset();
+		}
+		chunk.lastActiveTick = tickCount;
+		chunk.checksumValid = false;
+		diag.wakes++;
+	}
+	return chunk.sim.get();
+}
+
+Simulation *ChunkWorld::FocusSim(Vec2<int> cam)
+{
+	activeCam = cam;
+	auto centre = cam + Vec2<int>{ ChunkW / 2, ChunkH / 2 };
+	auto [cx, cy] = ChunkOf(centre.X, centre.Y);
+	return WriteSim(cx, cy);
+}
+
+void ChunkWorld::SetActiveBox(Vec2<int> cam)
+{
+	activeCam = cam;
+	auto minC = ChunkOf(cam.X, cam.Y);
+	auto maxC = ChunkOf(cam.X + ChunkW - 1, cam.Y + ChunkH - 1);
+	for (int cy = minC.second - 1; cy <= maxC.second + 1; cy++)
+	{
+		for (int cx = minC.first - 1; cx <= maxC.first + 1; cx++)
+		{
+			bool inWindow = cx >= minC.first && cx <= maxC.first && cy >= minC.second && cy <= maxC.second;
+			auto it = chunks.find(Key(cx, cy));
+			if (it == chunks.end())
+			{
+				// Chunks intersecting the window itself are always
+				// resident (possibly empty) so the view is complete;
+				// absent neighbours stay absent.
+				if (inWindow)
+					WriteSim(cx, cy);
+			}
+			else if (!it->second.sim && it->second.snapshot)
+			{
+				WriteSim(cx, cy); // wake sleeping chunks inside the box
+			}
+		}
+	}
+}
+
+bool ChunkWorld::ChunkIsEmpty(const Chunk &chunk) const
+{
+	if (!chunk.sim)
+		return chunk.snapshot == nullptr || chunk.snapshot->particlesCount == 0;
+	const auto &sim = *chunk.sim;
+	if (sim.NUM_PARTS > 0 || !sim.signs.empty())
+		return false;
+	for (int y = 0; y < YCELLS; y++)
+		for (int x = 0; x < XCELLS; x++)
+			if (sim.bmap[y][x])
+				return false;
+	return true;
+}
+
+uint64_t ChunkWorld::ActivityChecksum(const Simulation &sim) const
+{
+	uint64_t h = 1469598103934665603ULL;
+	auto mix = [&h](uint64_t v) {
+		h ^= v;
+		h *= 1099511628211ULL;
+	};
+	mix(uint64_t(sim.parts.active));
+	for (int i = 0; i < sim.parts.active; i++)
+	{
+		const auto &p = sim.parts[i];
+		if (!p.type)
+			continue;
+		mix(uint64_t(p.type));
+		mix(uint64_t(int(p.x * 4)));
+		mix(uint64_t(int(p.y * 4)));
+		mix(uint64_t(int(p.temp * 4)));
+	}
+	return h;
+}
+
+void ChunkWorld::SleepChunk(Chunk &chunk, int cx, int cy, bool force)
+{
+	(void)cx; (void)cy;
+	if (!chunk.sim)
+		return;
+	chunk.snapshot = chunk.sim->Save(true, RES.OriginRect());
+	chunk.sim.reset();
+	chunk.checksumValid = false;
+	diag.sleeps++;
+	if (force)
+		diag.forceSleeps++;
+}
+
+void ChunkWorld::TickAll()
+{
+	tickCount++;
+	// Seam rescue FIRST (see HandoversFrom): the engine kills every
+	// particle in a chunk's outer CELL-wide frame during its own tick,
+	// so outward-moving frame particles are handed over before any
+	// chunk ticks, while they still exist.
+	HandoversFromAll();
+	// Deterministic order: the map key packs (cy, cx), so iteration is
+	// cy-major, cx-minor, as the design note specifies.
+	for (auto &[key, chunk] : chunks)
+	{
+		if (!chunk.sim)
+			continue;
+		int cx = KeyCx(key), cy = KeyCy(key);
+		chunk.sim->BeforeSim(true);
+		chunk.sim->UpdateParticles(0, NPART);
+		// Particles whose moves ended at this chunk's frame were
+		// recorded as seam escapes by Simulation::move(); hand them
+		// over now, before the next chunk ticks.
+		DrainEscapes(*chunk.sim, cx, cy);
+		chunk.sim->AfterSim();
+	}
+	DoAirAndHeatExchange();
+
+	// Residency management: sleep chunks outside the active box that have
+	// shown no activity for SleepAfterTicks; drop chunks that are empty.
+	auto minC = ChunkOf(activeCam.X, activeCam.Y);
+	auto maxC = ChunkOf(activeCam.X + ChunkW - 1, activeCam.Y + ChunkH - 1);
+	auto inBox = [&](int cx, int cy) {
+		return cx >= minC.first - 1 && cx <= maxC.first + 1 &&
+		       cy >= minC.second - 1 && cy <= maxC.second + 1;
+	};
+	for (auto it = chunks.begin(); it != chunks.end(); )
+	{
+		auto &chunk = it->second;
+		int cx = KeyCx(it->first), cy = KeyCy(it->first);
+		if (!chunk.sim)
+		{
+			++it;
+			continue;
+		}
+		if (inBox(cx, cy))
+		{
+			chunk.lastActiveTick = tickCount;
+			++it;
+			continue;
+		}
+		auto cs = ActivityChecksum(*chunk.sim);
+		if (!chunk.checksumValid || cs != chunk.activityChecksum)
+		{
+			chunk.activityChecksum = cs;
+			chunk.checksumValid = true;
+			chunk.lastActiveTick = tickCount;
+		}
+		if (tickCount - chunk.lastActiveTick >= SleepAfterTicks)
+		{
+			if (ChunkIsEmpty(chunk))
+			{
+				it = chunks.erase(it);
+				continue;
+			}
+			SleepChunk(chunk, cx, cy, false);
+		}
+		++it;
+	}
+	// Hard resident budget: force-sleep least-recently-active chunks
+	// outside the active box. The box itself is never force-slept.
+	while (true)
+	{
+		int resident = 0;
+		for (auto &[key, chunk] : chunks)
+			if (chunk.sim)
+				resident++;
+		if (resident <= MaxResident)
+			break;
+		int64_t worstKey = 0;
+		uint64_t worstTick = UINT64_MAX;
+		bool found = false;
+		for (auto &[key, chunk] : chunks)
+		{
+			if (!chunk.sim)
+				continue;
+			int cx = KeyCx(key), cy = KeyCy(key);
+			if (inBox(cx, cy))
+				continue;
+			if (chunk.lastActiveTick < worstTick)
+			{
+				worstTick = chunk.lastActiveTick;
+				worstKey = key;
+				found = true;
+			}
+		}
+		if (!found)
+			break; // everything resident is inside the active box
+		auto &chunk = chunks[worstKey];
+		int cx = KeyCx(worstKey), cy = KeyCy(worstKey);
+		std::cout << "ChunkWorld: force-sleeping chunk " << cx << "," << cy
+		          << " (resident budget " << MaxResident << ")" << std::endl;
+		if (ChunkIsEmpty(chunk))
+			chunks.erase(worstKey);
+		else
+			SleepChunk(chunk, cx, cy, true);
+	}
+	RefreshDiagnostics();
+}
+
+void ChunkWorld::RefreshDiagnostics()
+{
+	diag.residentChunks = 0;
+	diag.sleepingChunks = 0;
+	diag.totalParticles = 0;
+	for (auto &[key, chunk] : chunks)
+	{
+		if (chunk.sim)
+		{
+			diag.residentChunks++;
+			diag.totalParticles += chunk.sim->NUM_PARTS;
+		}
+		else
+		{
+			diag.sleepingChunks++;
+			if (chunk.snapshot)
+				diag.totalParticles += chunk.snapshot->particlesCount;
+		}
+	}
+}
+
+std::vector<std::pair<int, int>> ChunkWorld::AllChunkKeys() const
+{
+	std::vector<std::pair<int, int>> keys;
+	for (auto &[key, chunk] : chunks)
+		keys.push_back({ KeyCx(key), KeyCy(key) });
+	return keys;
+}
+
+// ---------------------------------------------------------------- seams
+
+void ChunkWorld::ExchangeAirAndHeat(Simulation &a, Simulation &b, bool horizontal)
+{
+	auto relax = [](float &x, float &y) {
+		float m = (x + y) * 0.5f;
+		x = m;
+		y = m;
+	};
+	if (horizontal)
+	{
+		// a's right air column faces b's left air column.
+		for (int y = 0; y < YCELLS; y++)
+		{
+			relax(a.pv[y][XCELLS - 1], b.pv[y][0]);
+			relax(a.vx[y][XCELLS - 1], b.vx[y][0]);
+			relax(a.vy[y][XCELLS - 1], b.vy[y][0]);
+			relax(a.hv[y][XCELLS - 1], b.hv[y][0]);
+			relax(a.fvx[y][XCELLS - 1], b.fvx[y][0]);
+			relax(a.fvy[y][XCELLS - 1], b.fvy[y][0]);
+		}
+	}
+	else
+	{
+		// a's bottom air row faces b's top air row.
+		for (int x = 0; x < XCELLS; x++)
+		{
+			relax(a.pv[YCELLS - 1][x], b.pv[0][x]);
+			relax(a.vx[YCELLS - 1][x], b.vx[0][x]);
+			relax(a.vy[YCELLS - 1][x], b.vy[0][x]);
+			relax(a.hv[YCELLS - 1][x], b.hv[0][x]);
+			relax(a.fvx[YCELLS - 1][x], b.fvx[0][x]);
+			relax(a.fvy[YCELLS - 1][x], b.fvy[0][x]);
+		}
+	}
+	// Conductive heat exchange between the chunks' facing living
+	// surfaces, using the same heat-capacity-weighted equilibrium the
+	// engine computes between adjacent particles (design note 5.2).
+	auto &sd = SimulationData::CRef();
+	auto conduct = [&sd](Simulation &sa, int xa, int ya, Simulation &sb, int xb, int yb) {
+		int ra = sa.pmap[ya][xa];
+		int rb = sb.pmap[yb][xb];
+		if (!ra || !rb)
+			return;
+		auto &pa = sa.parts[ID(ra)];
+		auto &pb = sb.parts[ID(rb)];
+		if (!pa.type || !pb.type)
+			return;
+		if (sd.IsHeatInsulator(pa) || sd.IsHeatInsulator(pb))
+			return;
+		float hca = sd.HeatCapacityOf(pa);
+		float hcb = sd.HeatCapacityOf(pb);
+		if (hca + hcb <= 0.0f)
+			return;
+		float pt = restrict_flt((pa.temp * hca + pb.temp * hcb) / (hca + hcb), MIN_TEMP, MAX_TEMP);
+		pa.temp = pt;
+		pb.temp = pt;
+	};
+	// The paired cells are the closest ones in which particles can
+	// actually live: the engine kills anything in the outer CELL-wide
+	// frame every tick, so the seam's living surfaces are column
+	// XRES-CELL-1 of the western chunk and column CELL of the eastern
+	// one (and the matching rows for a horizontal seam).
+	if (horizontal)
+	{
+		for (int y = 0; y < YRES; y++)
+			conduct(a, XRES - CELL - 1, y, b, CELL, y);
+	}
+	else
+	{
+		for (int x = 0; x < XRES; x++)
+			conduct(a, x, YRES - CELL - 1, b, x, CELL);
+	}
+}
+
+void ChunkWorld::DoAirAndHeatExchange()
+{
+	// Snapshot the key list: exchanges never create chunks, but keep the
+	// iteration robust anyway.
+	auto keys = AllChunkKeys();
+	for (auto [cx, cy] : keys)
+	{
+		auto *a = ResidentSim(cx, cy);
+		if (!a)
+			continue;
+		if (auto *b = ResidentSim(cx + 1, cy))
+			ExchangeAirAndHeat(*a, *b, true);
+		if (auto *b = ResidentSim(cx, cy + 1))
+			ExchangeAirAndHeat(*a, *b, false);
+	}
+}
+
+bool ChunkWorld::HandOverOne(Simulation &src, int id, bool photon, int dstCx, int dstCy, float localX, float localY)
+{
+	auto &sp = src.parts[id];
+	if (!sp.type)
+		return true; // already gone; nothing to do
+	auto &sd = SimulationData::CRef();
+	int t = sp.type;
+	bool energy = (sd.elements[t].Properties & TYPE_ENERGY) != 0;
+	auto *dst = WriteSim(dstCx, dstCy);
+	int tx = std::clamp(int(localX + 0.5f), 0, XRES - 1);
+	int ty = std::clamp(int(localY + 0.5f), 0, YRES - 1);
+	int occupied = energy ? dst->photons[ty][tx] : dst->pmap[ty][tx];
+	if (occupied)
+	{
+		diag.refusedHandovers++;
+		return false;
+	}
+	int ni = dst->parts.Alloc();
+	if (ni < 0)
+	{
+		diag.refusedHandovers++;
+		std::cout << "ChunkWorld: handover refused, chunk " << dstCx << "," << dstCy << " is full" << std::endl;
+		return false;
+	}
+	dst->parts[ni] = sp;
+	dst->parts[ni].x = localX;
+	dst->parts[ni].y = localY;
+	if (energy)
+		dst->photons[ty][tx] = PMAP(ni, t);
+	else
+		dst->pmap[ty][tx] = PMAP(ni, t);
+	dst->NUM_PARTS += 1;
+	dst->elementCount[t] += 1; // kill_part below decrements the source's
+	src.kill_part(id);
+	diag.handovers++;
+	auto dit = chunks.find(Key(dstCx, dstCy));
+	if (dit != chunks.end())
+		dit->second.lastActiveTick = tickCount;
+	(void)photon;
+	return true;
+}
+
+void ChunkWorld::DrainEscapes(Simulation &src, int srcCx, int srcCy)
+{
+	if (src.seamEscapes.empty())
+		return;
+	auto escapes = std::move(src.seamEscapes);
+	src.seamEscapes.clear();
+	for (auto &e : escapes)
+	{
+		if (e.id < 0 || e.id >= NPART)
+			continue;
+		const auto &p = src.parts[e.id];
+		if (!p.type)
+			continue; // died later in the same tick
+		// Stickmen and fighters never migrate (design note section 6);
+		// they stay clamped at the seam's interior edge.
+		if (p.type == PT_STKM || p.type == PT_FIGH || p.type == PT_STKM2)
+			continue;
+		int cellX = int(p.x + 0.5f), cellY = int(p.y + 0.5f);
+		// The particle must still be at the recorded edge; a reaction
+		// may have moved it elsewhere after its escape was recorded.
+		if (e.dx == 1 && cellX < XRES - CELL - 2)
+			continue;
+		if (e.dx == -1 && cellX > CELL + 1)
+			continue;
+		if (e.dy == 1 && cellY < YRES - CELL - 2)
+			continue;
+		if (e.dy == -1 && cellY > CELL + 1)
+			continue;
+		// The particle sits clamped at this chunk's last interior cell;
+		// it re-enters at the neighbour's first interior cell, keeping
+		// its sub-cell offset (a pure translation by the cell delta).
+		float lx = p.x, ly = p.y;
+		if (e.dx == 1)
+			lx = p.x - float(XRES - 2 * CELL - 1);
+		else if (e.dx == -1)
+			lx = p.x + float(XRES - 2 * CELL - 1);
+		if (e.dy == 1)
+			ly = p.y - float(YRES - 2 * CELL - 1);
+		else if (e.dy == -1)
+			ly = p.y + float(YRES - 2 * CELL - 1);
+		HandOverOne(src, e.id, false, srcCx + e.dx, srcCy + e.dy, lx, ly);
+	}
+}
+
+void ChunkWorld::HandoversFrom(Simulation &src, int srcCx, int srcCy)
+{
+	// The engine kills every particle in the outer CELL-wide frame on
+	// every tick (SimulationImpl::UpdateParticles: "Kill a particle off
+	// screen"), in every edge mode. So the seam scan covers the whole
+	// frame band, and it runs BEFORE the chunks tick (TickAll): a frame
+	// particle still moving outward is rescued into the neighbouring
+	// chunk; one that is not moving outward dies in the frame exactly
+	// as it would at the edge of the classic fixed world.
+	struct Transfer
+	{
+		int id;
+		bool photon;
+		int dstCx, dstCy;
+		float lx, ly;
+	};
+	std::vector<Transfer> transfers;
+	std::set<int> seen;
+	auto consider = [&](int cellValue, bool photon, int x, int y) {
+		if (!cellValue)
+			return;
+		int id = ID(cellValue);
+		if (!seen.insert(id).second)
+			return;
+		const auto &p = src.parts[id];
+		if (!p.type)
+			return;
+		// Stickmen and fighters never migrate (design note section 6).
+		if (p.type == PT_STKM || p.type == PT_FIGH || p.type == PT_STKM2)
+			return;
+		int dx = 0, dy = 0;
+		if (x >= XRES - CELL && p.vx > 0.0f)
+			dx = 1;
+		else if (x < CELL && p.vx < 0.0f)
+			dx = -1;
+		if (y >= YRES - CELL && p.vy > 0.0f)
+			dy = 1;
+		else if (y < CELL && p.vy < 0.0f)
+			dy = -1;
+		if (!dx && !dy)
+			return;
+		// The kill frame exists on both sides of the seam, so the
+		// rescued particle re-enters in the neighbour's first interior
+		// band (the cells where particles can live): eastward, frame
+		// cell c maps to CELL + (c - (XRES - CELL)); westward, to
+		// (XRES - CELL - 1) - c. The float position is translated by
+		// the integer cell delta, preserving the sub-cell offset.
+		float lx = p.x, ly = p.y;
+		if (dx == 1)
+			lx = p.x - float(XRES - 2 * CELL);
+		else if (dx == -1)
+			lx = p.x + float((XRES - CELL - 1) - 2 * x);
+		if (dy == 1)
+			ly = p.y - float(YRES - 2 * CELL);
+		else if (dy == -1)
+			ly = p.y + float((YRES - CELL - 1) - 2 * y);
+		transfers.push_back({ id, photon, srcCx + dx, srcCy + dy, lx, ly });
+	};
+	for (int y = 0; y < YRES; y++)
+	{
+		for (int x = 0; x < CELL; x++)
+		{
+			consider(src.pmap[y][x], false, x, y);
+			consider(src.photons[y][x], true, x, y);
+		}
+		for (int x = XRES - CELL; x < XRES; x++)
+		{
+			consider(src.pmap[y][x], false, x, y);
+			consider(src.photons[y][x], true, x, y);
+		}
+	}
+	for (int x = 0; x < XRES; x++)
+	{
+		for (int y = 0; y < CELL; y++)
+		{
+			consider(src.pmap[y][x], false, x, y);
+			consider(src.photons[y][x], true, x, y);
+		}
+		for (int y = YRES - CELL; y < YRES; y++)
+		{
+			consider(src.pmap[y][x], false, x, y);
+			consider(src.photons[y][x], true, x, y);
+		}
+	}
+	for (auto &tr : transfers)
+		HandOverOne(src, tr.id, tr.photon, tr.dstCx, tr.dstCy, tr.lx, tr.ly);
+}
+
+void ChunkWorld::HandoversFromAll()
+{
+	auto keys = AllChunkKeys();
+	for (auto [cx, cy] : keys)
+	{
+		if (auto *sim = ResidentSim(cx, cy))
+			HandoversFrom(*sim, cx, cy);
+	}
+}
+
+// ---------------------------------------------------------------- saves
+
+namespace
+{
+	void PutU32(std::vector<char> &out, uint32_t v)
+	{
+		for (int i = 0; i < 4; i++)
+			out.push_back(char((v >> (8 * i)) & 0xFF));
+	}
+	void PutU64(std::vector<char> &out, uint64_t v)
+	{
+		for (int i = 0; i < 8; i++)
+			out.push_back(char((v >> (8 * i)) & 0xFF));
+	}
+	struct Reader
+	{
+		const std::vector<char> &data;
+		size_t pos = 0;
+		bool GetU32(uint32_t &v)
+		{
+			if (pos + 4 > data.size())
+				return false;
+			v = 0;
+			for (int i = 0; i < 4; i++)
+				v |= uint32_t(uint8_t(data[pos++])) << (8 * i);
+			return true;
+		}
+		bool GetU64(uint64_t &v)
+		{
+			if (pos + 8 > data.size())
+				return false;
+			v = 0;
+			for (int i = 0; i < 8; i++)
+				v |= uint64_t(uint8_t(data[pos++])) << (8 * i);
+			return true;
+		}
+		bool GetBytes(size_t n, std::vector<char> &out)
+		{
+			if (pos + n > data.size())
+				return false;
+			out.assign(data.begin() + pos, data.begin() + pos + n);
+			pos += n;
+			return true;
+		}
+	};
+}
+
+std::vector<char> ChunkWorld::Serialise(Vec2<int> cam)
+{
+	std::vector<char> out;
+	out.insert(out.end(), { 'T', 'P', 'T', 'W' });
+	PutU32(out, 1); // format version
+	PutU32(out, uint32_t(cam.X));
+	PutU32(out, uint32_t(cam.Y));
+	PutU64(out, tickCount);
+	PutU32(out, uint32_t(chunks.size()));
+	for (auto &[key, chunk] : chunks)
+	{
+		PutU32(out, uint32_t(KeyCx(key)));
+		PutU32(out, uint32_t(KeyCy(key)));
+		std::unique_ptr<GameSave> save;
+		const GameSave *toSerialise = nullptr;
+		if (chunk.sim)
+		{
+			save = chunk.sim->Save(true, RES.OriginRect());
+			toSerialise = save.get();
+		}
+		else
+		{
+			toSerialise = chunk.snapshot.get();
+		}
+		std::vector<char> blob;
+		if (toSerialise)
+		{
+			// GameSave::Serialise's bool is not a success flag (upstream
+			// callers ignore it); the bytes are the save.
+			auto [ignored, bytes] = toSerialise->Serialise();
+			(void)ignored;
+			blob = std::move(bytes);
+		}
+		PutU32(out, uint32_t(blob.size()));
+		out.insert(out.end(), blob.begin(), blob.end());
+	}
+	return out;
+}
+
+bool ChunkWorld::Deserialise(const std::vector<char> &data, Vec2<int> &camOut)
+{
+	chunks.clear();
+	tickCount = 0;
+	diag = Diagnostics{};
+	if (data.size() < 4 || std::memcmp(data.data(), "TPTW", 4) != 0)
+		return false;
+	Reader r{ data, 4 };
+	uint32_t version = 0, camX = 0, camY = 0, count = 0;
+	uint64_t storedTick = 0;
+	if (!r.GetU32(version) || version != 1)
+		return false;
+	if (!r.GetU32(camX) || !r.GetU32(camY) || !r.GetU64(storedTick) || !r.GetU32(count))
+		return false;
+	if (count > 100000)
+		return false;
+	for (uint32_t i = 0; i < count; i++)
+	{
+		uint32_t cxu = 0, cyu = 0, len = 0;
+		if (!r.GetU32(cxu) || !r.GetU32(cyu) || !r.GetU32(len))
+		{
+			chunks.clear();
+			return false;
+		}
+		std::vector<char> blob;
+		if (!r.GetBytes(len, blob))
+		{
+			chunks.clear();
+			return false;
+		}
+		auto &chunk = chunks[Key(int32_t(cxu), int32_t(cyu))];
+		try
+		{
+			chunk.snapshot = std::make_unique<GameSave>(blob);
+		}
+		catch (const std::exception &)
+		{
+			chunks.clear();
+			return false;
+		}
+		chunk.lastActiveTick = 0;
+	}
+	tickCount = storedTick;
+	camOut = { int32_t(camX), int32_t(camY) };
+	RefreshDiagnostics();
+	return true;
+}

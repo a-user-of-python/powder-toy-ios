@@ -1,6 +1,7 @@
 simulation_files = files(
 	'Air.cpp',
 	'AccessProperty.cpp',
+	'ChunkWorld.cpp',
 	'Element.cpp',
 	'ElementClasses.cpp',
 	'GOLString.cpp',

@@ -68,7 +68,10 @@ GameModel::GameModel(GameView *newView):
 	decoSpace(DECOSPACE_SRGB),
 	view(newView)
 {
-	sim = Simulation::Factory();
+	// [port] The chunked world owns all simulations; `sim` points at the
+	// focus chunk (origin chunk at startup).
+	world.Reset();
+	sim = world.FocusSim(worldCam);
 	sim->useLuaCallbacks = true;
 	ren = new Renderer();
 
@@ -237,7 +240,8 @@ GameModel::~GameModel()
 		prefs.Set("Decoration.Alpha", (int)colour.Alpha);
 	}
 
-	sim.reset();
+	// [port] `sim` is non-owning (the chunked world owns the simulations
+	// and destroys them with itself); nothing to release here.
 	delete ren;
 	//if(activeTools)
 	//	delete[] activeTools;
@@ -866,6 +870,9 @@ void GameModel::SetSave(std::unique_ptr<SaveInfo> newSave, bool invertIncludePre
 	{
 		auto *saveData = currentSave.saveInfo->GetGameSave();
 		SaveToSimParameters(*saveData);
+		// [port] A standard save cannot represent the chunked world; it is
+		// imported into a fresh world's origin chunk (design note section 10).
+		ResetWorld();
 		sim->clear_sim();
 		view->PauseRendererThread();
 		ren->ClearAccumulation();
@@ -914,10 +921,27 @@ void GameModel::SetSaveFile(std::unique_ptr<SaveFile> newSave, bool invertInclud
 	currentFile = std::move(newSave);
 	currentSave = {};
 
+	// [port] World saves (.ptw, TPTW container) restore the whole chunked
+	// world instead of a single simulation.
+	if (currentFile && currentFile->HasWorldData())
+	{
+		view->PauseRendererThread();
+		ren->ClearAccumulation();
+		if (!LoadWorldData(currentFile->GetWorldData()))
+		{
+			ResetWorld();
+		}
+		notifySaveChanged();
+		UpdateQuickOptions();
+		return;
+	}
+
 	if (currentFile && currentFile->GetGameSave())
 	{
 		auto *saveData = currentFile->GetGameSave();
 		SaveToSimParameters(*saveData);
+		// [port] Import-at-origin, as in SetSave.
+		ResetWorld();
 		sim->clear_sim();
 		view->PauseRendererThread();
 		ren->ClearAccumulation();
@@ -931,7 +955,7 @@ void GameModel::SetSaveFile(std::unique_ptr<SaveFile> newSave, bool invertInclud
 
 Simulation * GameModel::GetSimulation()
 {
-	return sim.get();
+	return sim;
 }
 
 Renderer * GameModel::GetRenderer()
@@ -1217,6 +1241,9 @@ void GameModel::FrameStep(int frames)
 
 void GameModel::ClearSimulation()
 {
+	// [port] Clearing means a fresh chunked world; the defaults below are
+	// then applied to its origin chunk.
+	ResetWorld();
 	//Load defaults
 	sim->gravityMode = GRAV_VERTICAL;
 	sim->customGravityX = 0.0f;
@@ -1687,6 +1714,19 @@ std::optional<CustomGOLData> GameModel::CheckCustomGol(String ruleString, String
 void GameModel::UpdateUpTo(int upTo)
 {
 	FrameTime::Span span(frameTime.get(), "GameModel::UpdateUpTo");
+	// [port] Chunked world: a full-frame update ticks every resident chunk
+	// (plus seam exchanges and residency), not just the focus chunk.
+	// Partial updates (particle debugger, Lua updateUpTo) keep the classic
+	// focus-chunk path below.
+	if (upTo == NPART && sim->debug_nextToUpdate == 0)
+	{
+		TickWorld();
+		if (queuedFrames)
+		{
+			queuedFrames--;
+		}
+		return;
+	}
 	if (upTo < sim->debug_nextToUpdate)
 	{
 		upTo = NPART;
@@ -1727,6 +1767,86 @@ void GameModel::AfterSim()
 	FrameTime::Span span(frameTime.get(), "GameModel::AfterSim");
 	sim->AfterSim();
 	CommandInterface::Ref().HandleEvent(AfterSimEvent{});
+}
+
+// ---------------------------------------------------------------------
+// [port] Chunked infinite world (v100.2.0, docs/INFINITE-DESIGN.md)
+
+void GameModel::RefreshFocusSim()
+{
+	world.SetFrameTime(frameTime.get());
+	world.SetActiveBox(worldCam);
+	auto *focus = world.FocusSim(worldCam);
+	if (focus != sim)
+	{
+		if (sim)
+		{
+			sim->useLuaCallbacks = false;
+		}
+		sim = focus;
+		if (sim)
+		{
+			sim->useLuaCallbacks = true;
+		}
+		notifySimulationChanged();
+	}
+}
+
+void GameModel::SetWorldOrigin(Vec2<int> newOrigin)
+{
+	// Snap to CELL multiples: stamp placement works in block (CELL)
+	// coordinates and expects the frame to stay block-aligned.
+	newOrigin.X -= ((newOrigin.X % CELL) + CELL) % CELL;
+	newOrigin.Y -= ((newOrigin.Y % CELL) + CELL) % CELL;
+	worldCam = newOrigin;
+	RefreshFocusSim();
+}
+
+void GameModel::TickWorld()
+{
+	FrameTime::Span span(frameTime.get(), "GameModel::TickWorld");
+	CommandInterface::Ref().HandleEvent(BeforeSimEvent{});
+	RefreshFocusSim();
+	world.TickAll();
+	CommandInterface::Ref().HandleEvent(AfterSimEvent{});
+	RefreshFocusSim();
+}
+
+void GameModel::ResetWorld()
+{
+	worldCam = { 0, 0 };
+	world.Reset();
+	if (sim)
+	{
+		sim->useLuaCallbacks = false;
+	}
+	sim = world.FocusSim(worldCam);
+	sim->useLuaCallbacks = true;
+	notifySimulationChanged();
+}
+
+std::vector<char> GameModel::SerialiseWorld()
+{
+	RefreshFocusSim();
+	return world.Serialise(worldCam);
+}
+
+bool GameModel::LoadWorldData(const std::vector<char> &data)
+{
+	Vec2<int> cam = { 0, 0 };
+	if (!world.Deserialise(data, cam))
+	{
+		return false;
+	}
+	if (sim)
+	{
+		sim->useLuaCallbacks = false;
+	}
+	sim = nullptr;
+	// SetWorldOrigin snaps the camera to CELL multiples, wakes the focus
+	// chunk (deserialised chunks start out sleeping) and notifies.
+	SetWorldOrigin(cam);
+	return true;
 }
 
 Tool *GameModel::GetToolByIndex(int index)

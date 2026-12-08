@@ -21,6 +21,24 @@ void Renderer::RenderBackground()
 	draw_air();
 }
 
+void Renderer::BlitFrom(const RendererFrame &src, Rect<int> srcRect, Vec2<int> dstPos)
+{
+	// Clip against this renderer's frame.
+	auto dstRect = RectSized(dstPos, srcRect.size);
+	auto clipped = video.Size().OriginRect() & dstRect;
+	if (clipped.size.X <= 0 || clipped.size.Y <= 0)
+	{
+		return;
+	}
+	auto srcPos = srcRect.pos + (clipped.pos - dstPos);
+	for (int y = 0; y < clipped.size.Y; y++)
+	{
+		auto srcIt = src.RowIterator({ srcPos.X, srcPos.Y + y });
+		auto dstIt = video.RowIterator({ clipped.pos.X, clipped.pos.Y + y });
+		std::copy_n(srcIt, clipped.size.X, dstIt);
+	}
+}
+
 void Renderer::RenderSimulation()
 {
 	draw_grav();

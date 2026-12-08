@@ -256,7 +256,24 @@ void GameController::PlaceSave(ui::Point position)
 	if (placeSave)
 	{
 		HistorySnapshot();
-		gameModel->GetSimulation()->Load(placeSave, !gameView->ShiftBehaviour(), position);
+		// [port] Chunked world: the stamp lands at its world position,
+		// split over every chunk it intersects; Simulation::Load clips
+		// per chunk (v100.2.0). `position` is in block coordinates.
+		auto &world = gameModel->GetWorld();
+		auto camBlocks = gameModel->GetWorldOrigin() / CELL;
+		auto wMin = Vec2<int>{ position.X, position.Y } + camBlocks;
+		auto wMax = wMin + placeSave->blockSize - Vec2<int>{ 1, 1 };
+		auto c0 = ChunkWorld::ChunkOf(wMin.X * CELL, wMin.Y * CELL);
+		auto c1 = ChunkWorld::ChunkOf(wMax.X * CELL, wMax.Y * CELL);
+		for (int cy = c0.second; cy <= c1.second; cy++)
+		{
+			for (int cx = c0.first; cx <= c1.first; cx++)
+			{
+				auto *chunkSim = world.WriteSim(cx, cy);
+				auto chunkBlockOrigin = ChunkWorld::ChunkOrigin(cx, cy) / CELL;
+				chunkSim->Load(placeSave, !gameView->ShiftBehaviour(), wMin - chunkBlockOrigin);
+			}
+		}
 		gameModel->SetPaused(placeSave->paused | gameModel->GetPaused());
 		Client::Ref().MergeStampAuthorInfo(placeSave->authors);
 	}
@@ -365,45 +382,129 @@ ui::Point GameController::NormaliseBlockCoord(ui::Point point)
 	return (point/CELL)*CELL;
 }
 
+// ---------------------------------------------------------------------
+// [port] Chunked world tool routing (v100.2.0, docs/INFINITE-DESIGN.md
+// section 6). A stroke is replayed once per chunk it intersects, in that
+// chunk's local coordinates; Simulation::CreateParts bounds-checks every
+// brush point, so each chunk draws exactly its own part of the stroke.
+
+namespace
+{
+	struct ChunkTarget
+	{
+		Simulation *sim;
+		Vec2<int> frameOrigin; // chunk's top-left cell in frame coordinates
+	};
+
+	ChunkTarget ToTarget(GameModel *model, int cx, int cy)
+	{
+		return { model->GetWorld().WriteSim(cx, cy), ChunkWorld::ChunkOrigin(cx, cy) - model->GetWorldOrigin() };
+	}
+
+	std::vector<ChunkTarget> WorldTargets(GameModel *model, Vec2<int> wMin, Vec2<int> wMax)
+	{
+		std::vector<ChunkTarget> out;
+		auto c0 = ChunkWorld::ChunkOf(wMin.X, wMin.Y);
+		auto c1 = ChunkWorld::ChunkOf(wMax.X, wMax.Y);
+		for (int cy = c0.second; cy <= c1.second; cy++)
+		{
+			for (int cx = c0.first; cx <= c1.first; cx++)
+			{
+				out.push_back(ToTarget(model, cx, cy));
+			}
+		}
+		return out;
+	}
+
+	ChunkTarget WorldTargetAt(GameModel *model, Vec2<int> framePoint)
+	{
+		auto w = framePoint + model->GetWorldOrigin();
+		auto c = ChunkWorld::ChunkOf(w.X, w.Y);
+		return ToTarget(model, c.first, c.second);
+	}
+
+	ui::Point Local(ChunkTarget const &t, ui::Point framePoint)
+	{
+		return framePoint - ui::Point(t.frameOrigin.X, t.frameOrigin.Y);
+	}
+
+	SimulationSample WorldSampleAt(GameModel *model, Vec2<int> framePoint)
+	{
+		auto w = framePoint + model->GetWorldOrigin();
+		auto c = ChunkWorld::ChunkOf(w.X, w.Y);
+		auto *sim = model->GetWorld().ResidentSim(c.first, c.second);
+		if (!sim)
+		{
+			return SimulationSample{};
+		}
+		auto local = w - ChunkWorld::ChunkOrigin(c.first, c.second);
+		return sim->GetSample(local.X, local.Y);
+	}
+
+	Vec2<int> StrokeMin(GameModel *model, ui::Point p1, ui::Point p2, Vec2<int> expand)
+	{
+		auto cam = model->GetWorldOrigin();
+		auto w1 = Vec2<int>{ p1.X, p1.Y } + cam;
+		auto w2 = Vec2<int>{ p2.X, p2.Y } + cam;
+		return { std::min(w1.X, w2.X), std::min(w1.Y, w2.Y) } - expand;
+	}
+
+	Vec2<int> StrokeMax(GameModel *model, ui::Point p1, ui::Point p2, Vec2<int> expand)
+	{
+		auto cam = model->GetWorldOrigin();
+		auto w1 = Vec2<int>{ p1.X, p1.Y } + cam;
+		auto w2 = Vec2<int>{ p2.X, p2.Y } + cam;
+		return { std::max(w1.X, w2.X), std::max(w1.Y, w2.Y) } + expand;
+	}
+}
+
 void GameController::DrawRect(int toolSelection, ui::Point point1, ui::Point point2)
 {
-	Simulation * sim = gameModel->GetSimulation();
 	Tool * activeTool = gameModel->GetActiveTool(toolSelection);
 	gameModel->SetLastTool(activeTool);
 	Brush &cBrush = gameModel->GetBrush();
 	if (!activeTool)
 		return;
 	activeTool->Strength = 1.0f;
-	activeTool->DrawRect(sim, cBrush, point1, point2);
+	auto targets = WorldTargets(gameModel, StrokeMin(gameModel, point1, point2, { 0, 0 }), StrokeMax(gameModel, point1, point2, { 0, 0 }));
+	for (auto &t : targets)
+	{
+		activeTool->DrawRect(t.sim, cBrush, Local(t, point1), Local(t, point2));
+	}
 }
 
 void GameController::DrawLine(int toolSelection, ui::Point point1, ui::Point point2)
 {
-	Simulation * sim = gameModel->GetSimulation();
 	Tool * activeTool = gameModel->GetActiveTool(toolSelection);
 	gameModel->SetLastTool(activeTool);
 	Brush &cBrush = gameModel->GetBrush();
 	if (!activeTool)
 		return;
 	activeTool->Strength = 1.0f;
-	activeTool->DrawLine(sim, cBrush, point1, point2, false);
+	auto radius = cBrush.GetRadius();
+	auto expand = Vec2<int>{ radius.X + 1, radius.Y + 1 };
+	auto targets = WorldTargets(gameModel, StrokeMin(gameModel, point1, point2, expand), StrokeMax(gameModel, point1, point2, expand));
+	for (auto &t : targets)
+	{
+		activeTool->DrawLine(t.sim, cBrush, Local(t, point1), Local(t, point2), false);
+	}
 }
 
 void GameController::DrawFill(int toolSelection, ui::Point point)
 {
-	Simulation * sim = gameModel->GetSimulation();
 	Tool * activeTool = gameModel->GetActiveTool(toolSelection);
 	gameModel->SetLastTool(activeTool);
 	Brush &cBrush = gameModel->GetBrush();
 	if (!activeTool)
 		return;
 	activeTool->Strength = 1.0f;
-	activeTool->DrawFill(sim, cBrush, point);
+	// [port] Flood fill stays inside one chunk (design note section 6).
+	auto t = WorldTargetAt(gameModel, { point.X, point.Y });
+	activeTool->DrawFill(t.sim, cBrush, Local(t, point));
 }
 
 void GameController::DrawPoints(int toolSelection, ui::Point oldPos, ui::Point newPos, bool held)
 {
-	Simulation * sim = gameModel->GetSimulation();
 	Tool * activeTool = gameModel->GetActiveTool(toolSelection);
 	gameModel->SetLastTool(activeTool);
 	Brush &cBrush = gameModel->GetBrush();
@@ -417,10 +518,16 @@ void GameController::DrawPoints(int toolSelection, ui::Point oldPos, ui::Point n
 	activeTool->shiftBehaviour = gameView->ShiftBehaviour();
 	activeTool->ctrlBehaviour = gameView->CtrlBehaviour();
 	activeTool->altBehaviour = gameView->AltBehaviour();
-	if (!held)
-		activeTool->Draw(sim, cBrush, newPos);
-	else
-		activeTool->DrawLine(sim, cBrush, oldPos, newPos, true);
+	auto radius = cBrush.GetRadius();
+	auto expand = Vec2<int>{ radius.X + 1, radius.Y + 1 };
+	auto targets = WorldTargets(gameModel, StrokeMin(gameModel, oldPos, newPos, expand), StrokeMax(gameModel, oldPos, newPos, expand));
+	for (auto &t : targets)
+	{
+		if (!held)
+			activeTool->Draw(t.sim, cBrush, Local(t, newPos));
+		else
+			activeTool->DrawLine(t.sim, cBrush, Local(t, oldPos), Local(t, newPos), true);
+	}
 }
 
 bool GameController::LoadClipboard()
@@ -444,22 +551,27 @@ void GameController::TransformPlaceSave(Mat2<int> transform, Vec2<int> nudge)
 
 void GameController::ToolClick(int toolSelection, ui::Point point)
 {
-	Simulation * sim = gameModel->GetSimulation();
 	Tool * activeTool = gameModel->GetActiveTool(toolSelection);
 	Brush &cBrush = gameModel->GetBrush();
 	if (!activeTool)
 		return;
-	activeTool->Click(sim, cBrush, point);
+	auto t = WorldTargetAt(gameModel, { point.X, point.Y });
+	activeTool->Click(t.sim, cBrush, Local(t, point));
 }
 
 void GameController::ToolDrag(int toolSelection, ui::Point point1, ui::Point point2)
 {
-	Simulation * sim = gameModel->GetSimulation();
 	Tool * activeTool = gameModel->GetActiveTool(toolSelection);
 	Brush &cBrush = gameModel->GetBrush();
 	if (!activeTool)
 		return;
-	activeTool->Drag(sim, cBrush, point1, point2);
+	auto radius = cBrush.GetRadius();
+	auto expand = Vec2<int>{ radius.X + 1, radius.Y + 1 };
+	auto targets = WorldTargets(gameModel, StrokeMin(gameModel, point1, point2, expand), StrokeMax(gameModel, point1, point2, expand));
+	for (auto &t : targets)
+	{
+		activeTool->Drag(t.sim, cBrush, Local(t, point1), Local(t, point2));
+	}
 }
 
 static Rect<int> SaneSaveRect(Vec2<int> point1, Vec2<int> point2)
@@ -616,6 +728,13 @@ bool GameController::TextEditing(String text)
 bool GameController::KeyPress(int key, int scan, bool repeat, bool shift, bool ctrl, bool alt)
 {
 	bool ret = commandInterface->HandleEvent(KeyPressEvent{ { key, scan, repeat, shift, ctrl, alt } });
+	// [port] Shift+arrows travel the world camera; plain arrows keep
+	// driving the stickman, as upstream (v100.2.0).
+	if (shift && (key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_UP || key == SDLK_DOWN))
+	{
+		ShiftWorldCameraCells((key == SDLK_RIGHT) - (key == SDLK_LEFT), (key == SDLK_DOWN) - (key == SDLK_UP));
+		return true;
+	}
 	if (repeat)
 		return ret;
 	if (ret)
@@ -921,10 +1040,16 @@ void GameController::Update()
 	auto &sd = SimulationData::CRef();
 	ui::Point pos = gameView->GetMousePosition();
 	gameModel->GetRendererSettings().mousePos = PointTranslate(pos);
+	// [port] Sample the chunk that owns the world point under the cursor.
 	if (pos.X < XRES && pos.Y < YRES)
-		gameView->SetSample(gameModel->GetSimulation()->GetSample(PointTranslate(pos).X, PointTranslate(pos).Y));
+	{
+		auto p = PointTranslate(pos);
+		gameView->SetSample(WorldSampleAt(gameModel, { p.X, p.Y }));
+	}
 	else
-		gameView->SetSample(gameModel->GetSimulation()->GetSample(pos.X, pos.Y));
+	{
+		gameView->SetSample(WorldSampleAt(gameModel, { pos.X, pos.Y }));
+	}
 
 	Simulation * sim = gameModel->GetSimulation();
 	if (gameModel->IsSimRunning())
@@ -1277,6 +1402,9 @@ void GameController::OpenLocalSaveWindow(bool asCurrent)
 		if (!asCurrent || !gameModel->GetSaveFile())
 		{
 			tempSave->SetGameSave(std::move(gameSave));
+			// [port] The file on disk is the whole chunked world (.ptw);
+			// the GameSave above only feeds the thumbnail (v100.2.0).
+			tempSave->SetWorldData(gameModel->SerialiseWorld());
 			new LocalSaveActivity(std::move(tempSave), [this](auto file) {
 				gameModel->SetSaveFile(std::move(file), gameView->ShiftBehaviour());
 			});
@@ -1293,8 +1421,19 @@ void GameController::OpenLocalSaveWindow(bool asCurrent)
 			gameSave->authors = localSaveInfo;
 
 			Platform::MakeDirectory(LOCAL_SAVE_DIR);
+			// [port] Overwriting a world save writes the TPTW container,
+			// not a single-chunk OPS serialisation (v100.2.0).
+			bool isWorldFile = gameModel->GetSaveFile()->HasWorldData();
 			std::vector<char> saveData;
-			std::tie(std::ignore, saveData) = gameSave->Serialise();
+			if (isWorldFile)
+			{
+				saveData = gameModel->SerialiseWorld();
+				tempSave->SetWorldData(saveData);
+			}
+			else
+			{
+				std::tie(std::ignore, saveData) = gameSave->Serialise();
+			}
 			tempSave->SetGameSave(std::move(gameSave));
 			gameModel->SetSaveFile(std::move(tempSave), gameView->ShiftBehaviour());
 			if (saveData.size() == 0)
@@ -1791,7 +1930,20 @@ void GameController::AfterSimDraw()
 
 bool GameController::ThreadedRenderingAllowed()
 {
-	return gameModel->GetThreadedRendering() && !GetPaused() && !commandInterface->HaveSimGraphicsEventHandlers();
+	// [port] Threaded rendering is disabled once the world has more than
+	// one chunk: the composited view reads several chunk simulations
+	// while the world tick writes them (v100.2.0).
+	return gameModel->GetThreadedRendering() && !GetPaused() && !commandInterface->HaveSimGraphicsEventHandlers() && gameModel->GetWorld().ChunkCount() <= 1;
+}
+
+void GameController::ShiftWorldCameraCells(int dx, int dy)
+{
+	gameModel->ShiftWorldOrigin({ dx * 64, dy * 64 });
+}
+
+void GameController::PanWorldCamera(int dxCells, int dyCells)
+{
+	gameModel->ShiftWorldOrigin({ dxCells, dyCells });
 }
 
 void GameController::SetToolIndex(ByteString identifier, std::optional<int> index)

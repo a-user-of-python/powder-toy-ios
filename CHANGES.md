@@ -129,3 +129,8 @@ Approx. dates for all entries: December 2026.
   `loslib.c`'s `system()` call (unavailable on iOS) is replaced with a
   constant failure result, so Lua `os.execute()` reports failure instead
   of running shell commands. Only the dependency is patched, not TPT.
+- The build sets `-Dplatform_clipboard=false`: upstream's macOS clipboard
+  backend needs the Cocoa framework / NSPasteboard, which do not exist on
+  iOS. The game then uses upstream's own in-process clipboard backend
+  (`Local.cpp`), so copy/paste of simulation data works inside the app;
+  only cross-app/cross-window clipboard transfer is unavailable.

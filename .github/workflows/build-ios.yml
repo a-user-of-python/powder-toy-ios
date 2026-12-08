@@ -42,6 +42,7 @@ jobs:
           -Dhttp=false
           -Dlua=lua5.2
           -Dcan_install=no
+          -Dplatform_clipboard=false
 
       - name: Build
         run: ninja -C build-ios -v

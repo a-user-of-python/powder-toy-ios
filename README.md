@@ -1,3 +1,10 @@
+> **Unofficial iPadOS port.** This repository is a fork of The Powder Toy
+> v100.1.400 adapted for touch on iPadOS. It is not affiliated with or
+> endorsed by The Powder Toy team. See [README-IOS.md](README-IOS.md) for
+> install and touch-control documentation and [CHANGES.md](CHANGES.md)
+> for the full list of modifications (GPLv3 §5). Everything below this
+> note is upstream's original README.
+
 The Powder Toy - June 2026
 ==========================
 

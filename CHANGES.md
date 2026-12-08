@@ -1,0 +1,127 @@
+# Changes in this fork (GPLv3 §5 notices)
+
+This repository is an **unofficial port** of The Powder Toy to iPadOS.
+Upstream: <https://github.com/The-Powder-Toy/The-Powder-Toy>, release tag
+**v100.1.400**. The first commit of this repository is the unmodified
+upstream source of that tag. Every change made by the port is listed below;
+changed code is also marked with `[port]` comments in the source. This list
+is the change notice required by §5(a) of the GNU General Public License,
+version 3, under which the whole work remains licensed (see `LICENSE`,
+reproduced verbatim from upstream).
+
+Approx. dates for all entries: December 2026.
+
+## Build system
+
+- `meson.build` (top level)
+  - Reads a new Meson external property, `tpt_ios`, from the cross file.
+  - On iOS: defines `TPT_IOS=1` for all C++ code and links the iOS
+    frameworks SDL2 needs (Foundation, UIKit, CoreGraphics, CoreMotion,
+    CoreAudio, CoreVideo, QuartzCore, AudioToolbox, AVFoundation, Metal,
+    OpenGLES, GameController, CoreHaptics) explicitly, because they do not
+    propagate through the pkg-config files Meson consumes.
+- `src/meson.build`
+  - iOS now gets the configuration upstream reserves for Android:
+    `DEFAULT_TOUCH_UI=true` (touch UI by default; this switches on
+    drag-panning with momentum in `ScrollPanel`, upstream's own touch
+    support) and `FORCE_WINDOW_FRAME_OPS=forceWindowFrameOpsHandheld`
+    (fullscreen, non-resizable window logic).
+- New directory `ios/`:
+  - `build-deps.sh` — cross-builds the dependencies for iOS arm64 from
+    source (SDL2 2.32.8, Lua 5.2.4, FFTW 3.3.10 single-precision,
+    libpng 1.6.44, jsoncpp 1.9.6) into a prefix with pkg-config files.
+    zlib and bzip2 come from the iOS SDK. If SDL2's CMake install does not
+    provide `libSDL2main.a`, the script compiles upstream's UIKit main
+    entry point into one so `sdl2.pc` resolves.
+  - `gen-cross.sh` — generates the Meson cross file and compiler /
+    pkg-config wrapper scripts for the iphoneos SDK. The cross file
+    describes the host as darwin/aarch64 (so upstream's macOS code paths
+    are reused) and sets `tpt_ios = true`.
+  - `Info.plist` — the app bundle's property list (bundle id
+    `com.user.powdertoy`, fullscreen, file sharing enabled so the data
+    folder is visible in the Files app).
+  - `package-ipa.sh` — assembles `Payload/Powder.app` and the unsigned
+    `.ipa`, rendering app icons from upstream's pre-rendered icon with
+    `sips`.
+- New `.github/workflows/build-ios.yml` — GitHub Actions workflow (standard
+  macOS runner) that builds the dependencies, configures with Meson
+  (`-Dhttp=false -Dlua=lua5.2 -Dcan_install=no`), builds, packages and
+  uploads the unsigned IPA as a run artifact. No signing material is used
+  or stored in this repository.
+
+## Configuration choices (no upstream code changed)
+
+- **HTTP is disabled** (`-Dhttp=false`), so libcurl is not needed. Effect:
+  the online save browser, accounts, comments, tags and update checks are
+  unavailable in this port. Local saves, stamps and the full simulation
+  are unaffected. This is a deliberate v1 cut to keep the iOS dependency
+  set buildable; it may be revisited.
+- **Lua 5.2** is used (a configuration upstream supports, e.g. for its
+  Emscripten build) instead of LuaJIT.
+- File/URL association setup is disabled (`-Dcan_install=no`), as on
+  upstream's other non-desktop platforms.
+
+## Source changes
+
+- `src/PowderToy.cpp`
+  - On iOS, SDL's touch↔mouse event synthesis hints are turned off,
+    because the port translates finger events itself (below); otherwise
+    every input would arrive twice.
+- `src/PowderToySDL.cpp` — the touch layer (all of it inside
+  `#ifdef TPT_IOS`):
+  - Finger events are translated into the same engine mouse calls the
+    desktop event cases make: tap = left click; drag = left-button drag;
+    long press (450 ms, still) = middle click (pick/sample element);
+    two-finger tap = right click; pinch = mouse wheel at the midpoint
+    (brush size); two-finger drag = mouse wheel at the midpoint
+    (scrolls panels). Finger coordinates are converted with
+    `SDL_RenderWindowToLogical`, the same conversion the mouse path
+    effectively uses.
+  - While a one-finger drag draws in the simulation, the game's own zoom
+    window (desktop magnifier) is switched on so the finger does not
+    hide the cells being placed, and switched back off at the end of the
+    stroke unless the user had enabled it themselves.
+  - A per-frame `TouchUpdate()` call in `EngineProcess` drives long-press
+    detection.
+- `src/gui/game/GameController.h`, `src/gui/game/GameController.cpp`
+  - Added a trivial `GameController::GetZoomEnabled()` getter (forwards
+    to the model) for the touch layer's zoom-window handling.
+- `src/gui/game/GameView.h`, `src/gui/game/GameView.cpp`
+  - On iOS, a press that starts on the bottom tool strip and turns into a
+    horizontal drag (the strip scrolls by following the pointer) no
+    longer selects the tool under the finger when released; the release
+    is delivered outside the window so no tool button treats the scroll
+    as a click.
+- `src/common/platform/DdirCommon.cpp`
+  - On iOS, the default data folder is the app's `Documents` directory
+    (via `$HOME`) instead of SDL's Application Support path, so saves,
+    stamps and screenshots are visible in the Files app.
+- `src/common/platform/Darwin.cpp`
+  - On iOS, `Platform::OpenURI` is a no-op: iOS has no `open` command or
+    shell to run it with, so links in dialogs do nothing.
+
+## Deliberately unchanged
+
+- All simulation code, elements, tools and upstream UI logic.
+- `LICENSE` (GPLv3, verbatim) and all upstream copyright notices.
+- Scroll behaviour in dialogs: upstream's own TouchUI mode already
+  implements drag-panning with momentum in `ScrollPanel` (used by the
+  save browser, element search, options and other dialogs); the port
+  simply enables it.
+
+## Known limitations of the port
+
+- No online features (HTTP disabled, see above).
+- No mouse hover on iPad: interface elements that only reveal
+  information on hover (some tooltips) require a tap elsewhere; nothing
+  functional depends on hover, but tooltip text is less discoverable.
+- Keyboard shortcuts are unavailable without a hardware keyboard, except
+  where the UI already provides buttons (the bottom bar covers open,
+  save, pause, options, search and similar). Text fields do raise the
+  iOS software keyboard through SDL's text input.
+- The exact placement cell under a drawing finger is partly obscured by
+  the finger itself; the zoom window (above) mitigates this.
+- Save data lives in the app's Documents folder; there is no separate
+  in-game "export" feature beyond that.
+- A `.gitignore` was added for the port's local build directories
+  (`.ios-deps/`, `.ios-cross/`, `build-ios/`, `.deps-work/`).

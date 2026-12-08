@@ -105,6 +105,7 @@ public:
 	void InvertAirSim();
 	void LoadRenderPreset(int presetNum);
 	void SetZoomEnabled(bool zoomEnable);
+	bool GetZoomEnabled(); // [port] added for the iOS touch layer, see CHANGES.md
 	void SetZoomPosition(ui::Point position);
 	void AdjustBrushSize(int direction, bool logarithmic = false, bool xAxis = false, bool yAxis = false);
 	void SetBrushSize(ui::Point newSize);

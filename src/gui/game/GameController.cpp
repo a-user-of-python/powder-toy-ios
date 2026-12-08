@@ -985,6 +985,12 @@ void GameController::SetZoomEnabled(bool zoomEnabled)
 	gameModel->SetZoomEnabled(zoomEnabled);
 }
 
+// [port] added for the iOS touch layer, see CHANGES.md
+bool GameController::GetZoomEnabled()
+{
+	return gameModel->GetZoomEnabled();
+}
+
 void GameController::SetToolStrength(float value)
 {
 	gameModel->SetToolStrength(value);

@@ -3,10 +3,12 @@
 #include "WindowIcon.h"
 #include "Config.h"
 #include "gui/interface/Engine.h"
+#include "gui/game/GameController.h" // [port] for the touch layer's zoom window control
 #include "graphics/Graphics.h"
 #include "common/platform/Platform.h"
 #include "common/clipboard/Clipboard.h"
 #include "FrameSchedule.h"
+#include <cmath> // [port]
 #include <iostream>
 
 int desktopWidth = 1280;
@@ -298,11 +300,382 @@ void SDLSetScreen()
 	vsyncHint = newVsyncHint;
 }
 
+#ifdef TPT_IOS
+// [port] Touch input translation.
+//
+// SDL's own touch-to-mouse emulation is disabled (see PowderToy.cpp) and
+// finger events are translated here into the same engine calls the
+// SDL_MOUSE* cases in EventProcess make, so the entire interface below this
+// layer is unchanged upstream code:
+//
+//   tap              -> left click
+//   drag             -> left-button drag (draws in the simulation, drags
+//                       scroll panels via the upstream TouchUI panning,
+//                       scrolls the tool strip via its mouse-position logic)
+//   long press       -> middle click (picks/samples the element under the
+//                       finger; the desktop middle-click behaviour)
+//   two-finger tap   -> right click (draws with the secondary element,
+//                       the eraser by default)
+//   pinch            -> mouse wheel at the pinch midpoint (brush size, or
+//                       zoom window size while the zoom window is up)
+//   two-finger drag  -> mouse wheel at the midpoint (scrolls panels)
+//
+// While a one-finger drag draws in the simulation, the game's own zoom
+// window (the desktop magnifier) is switched on and follows the finger, so
+// the finger does not hide the exact cells being placed; it is switched
+// back off when the stroke ends, unless the user had it on already.
+//
+// See CHANGES.md.
+namespace
+{
+	constexpr int touchDragThreshold = 6;    // logical px before a press becomes a drag
+	constexpr Uint32 touchLongPressMs = 450; // hold time for a long press (pick)
+	constexpr Uint32 touchTapMaxMs = 350;    // max duration of a two-finger tap
+	constexpr int touchWheelStepPx = 12;     // pinch/drag distance per wheel step
+
+	struct TouchFinger
+	{
+		SDL_FingerID id = -1;
+		bool active = false;
+		bool dragging = false; // a left-button press is currently held for this finger
+		bool consumed = false; // long press fired, or this finger is a gesture leftover
+		int startX = 0, startY = 0; // logical coordinates
+		int x = 0, y = 0;           // logical coordinates
+		Uint32 downTime = 0;
+	};
+
+	struct TouchState
+	{
+		TouchFinger fingers[2];
+		int fingerCount = 0;
+		bool gesture = false;      // two fingers are down
+		bool gestureMoved = false; // the gesture turned into a pinch/drag
+		Uint32 gestureStartTime = 0;
+		int gestureLastDist = 0;
+		int gestureMidY = 0;
+		int pinchRemainder = 0; // pinch distance not yet emitted as wheel steps
+		int dragRemainder = 0;  // two-finger drag not yet emitted as wheel steps
+		bool autoZoom = false;  // the touch layer switched the zoom window on
+	};
+	TouchState touchState;
+
+	void TouchToLogical(float nx, float ny, int &lx, int &ly)
+	{
+		int ww = 0, wh = 0;
+		SDL_GetWindowSize(sdl_window, &ww, &wh);
+		float fx = 0, fy = 0;
+		SDL_RenderWindowToLogical(sdl_renderer, int(nx * float(ww)), int(ny * float(wh)), &fx, &fy);
+		lx = int(fx);
+		ly = int(fy);
+	}
+
+	void TouchMouseDown(int x, int y, unsigned button)
+	{
+		mousex = x;
+		mousey = y;
+		mouseButton = int(button);
+		hasMouseMoved = true;
+		ui::Engine::Ref().onMouseDown(x, y, button);
+		mouseDown = true;
+	}
+
+	void TouchMouseUp(int x, int y, unsigned button)
+	{
+		mousex = x;
+		mousey = y;
+		mouseButton = int(button);
+		ui::Engine::Ref().onMouseUp(x, y, button);
+		mouseDown = false;
+	}
+
+	void TouchMouseMove(int x, int y)
+	{
+		mousex = x;
+		mousey = y;
+		hasMouseMoved = true;
+		ui::Engine::Ref().onMouseMove(x, y);
+	}
+
+	void TouchSetAutoZoom(bool on)
+	{
+		auto &controller = GameController::Ref();
+		if (on && !controller.GetZoomEnabled())
+		{
+			controller.SetZoomEnabled(true);
+			touchState.autoZoom = true;
+		}
+		else if (!on && touchState.autoZoom)
+		{
+			controller.SetZoomEnabled(false);
+			touchState.autoZoom = false;
+		}
+	}
+
+	// End the first finger's mouse stroke, if any, without a click.
+	void TouchEndStroke()
+	{
+		auto &f = touchState.fingers[0];
+		if (f.dragging)
+		{
+			TouchMouseUp(f.x, f.y, SDL_BUTTON_LEFT);
+			f.dragging = false;
+		}
+		TouchSetAutoZoom(false);
+	}
+
+	void TouchBeginDrag(TouchFinger &f)
+	{
+		TouchMouseDown(f.startX, f.startY, SDL_BUTTON_LEFT);
+		f.dragging = true;
+		if (f.startX < XRES && f.startY < YRES)
+		{
+			// drawing in the simulation: bring up the magnifier
+			TouchSetAutoZoom(true);
+		}
+		if (f.x != f.startX || f.y != f.startY)
+		{
+			TouchMouseMove(f.x, f.y);
+		}
+	}
+
+	int TouchFingerDistance()
+	{
+		auto &a = touchState.fingers[0];
+		auto &b = touchState.fingers[1];
+		int dx = a.x - b.x, dy = a.y - b.y;
+		return int(std::sqrt(float(dx * dx + dy * dy)));
+	}
+
+	void TouchFingerDown(const SDL_TouchFingerEvent &tf)
+	{
+		int x, y;
+		TouchToLogical(tf.x, tf.y, x, y);
+		if (touchState.fingerCount == 1 && !touchState.gesture &&
+		    touchState.fingers[0].consumed && !touchState.fingers[0].dragging)
+		{
+			// a consumed leftover from a finished gesture is still down;
+			// forget it and treat this press as a fresh first finger
+			touchState.fingers[0].active = false;
+			touchState.fingerCount = 0;
+		}
+		if (touchState.fingerCount == 0)
+		{
+			auto &f = touchState.fingers[0];
+			f = TouchFinger{};
+			f.id = tf.fingerId;
+			f.active = true;
+			f.startX = f.x = x;
+			f.startY = f.y = y;
+			f.downTime = SDL_GetTicks();
+			touchState.fingerCount = 1;
+		}
+		else if (touchState.fingerCount == 1 && !touchState.gesture)
+		{
+			auto &f0 = touchState.fingers[0];
+			TouchEndStroke();
+			f0.consumed = true; // its release must not turn into a click
+			auto &f1 = touchState.fingers[1];
+			f1 = TouchFinger{};
+			f1.id = tf.fingerId;
+			f1.active = true;
+			f1.consumed = true;
+			f1.startX = f1.x = x;
+			f1.startY = f1.y = y;
+			f1.downTime = SDL_GetTicks();
+			touchState.fingerCount = 2;
+			touchState.gesture = true;
+			touchState.gestureMoved = false;
+			touchState.gestureStartTime = SDL_GetTicks();
+			touchState.gestureLastDist = TouchFingerDistance();
+			touchState.gestureMidY = (f0.y + f1.y) / 2;
+			touchState.pinchRemainder = 0;
+			touchState.dragRemainder = 0;
+		}
+		// third and further fingers are ignored
+	}
+
+	void TouchFingerMoved(const SDL_TouchFingerEvent &tf)
+	{
+		int x, y;
+		TouchToLogical(tf.x, tf.y, x, y);
+		TouchFinger *finger = nullptr;
+		for (auto &f : touchState.fingers)
+		{
+			if (f.active && f.id == tf.fingerId)
+			{
+				finger = &f;
+				break;
+			}
+		}
+		if (!finger)
+		{
+			return;
+		}
+		finger->x = x;
+		finger->y = y;
+		if (touchState.gesture)
+		{
+			auto &f0 = touchState.fingers[0];
+			auto &f1 = touchState.fingers[1];
+			int midX = (f0.x + f1.x) / 2;
+			int midY = (f0.y + f1.y) / 2;
+			int dist = TouchFingerDistance();
+			touchState.pinchRemainder += dist - touchState.gestureLastDist;
+			touchState.gestureLastDist = dist;
+			touchState.dragRemainder += -(midY - touchState.gestureMidY);
+			touchState.gestureMidY = midY;
+			while (touchState.pinchRemainder >= touchWheelStepPx)
+			{
+				ui::Engine::Ref().onMouseWheel(midX, midY, 1);
+				touchState.pinchRemainder -= touchWheelStepPx;
+				touchState.gestureMoved = true;
+			}
+			while (touchState.pinchRemainder <= -touchWheelStepPx)
+			{
+				ui::Engine::Ref().onMouseWheel(midX, midY, -1);
+				touchState.pinchRemainder += touchWheelStepPx;
+				touchState.gestureMoved = true;
+			}
+			while (touchState.dragRemainder >= touchWheelStepPx)
+			{
+				ui::Engine::Ref().onMouseWheel(midX, midY, 1);
+				touchState.dragRemainder -= touchWheelStepPx;
+				touchState.gestureMoved = true;
+			}
+			while (touchState.dragRemainder <= -touchWheelStepPx)
+			{
+				ui::Engine::Ref().onMouseWheel(midX, midY, -1);
+				touchState.dragRemainder += touchWheelStepPx;
+				touchState.gestureMoved = true;
+			}
+			return;
+		}
+		if (finger->consumed)
+		{
+			return;
+		}
+		if (!finger->dragging)
+		{
+			int dx = finger->x - finger->startX, dy = finger->y - finger->startY;
+			if (dx * dx + dy * dy >= touchDragThreshold * touchDragThreshold)
+			{
+				TouchBeginDrag(*finger);
+			}
+		}
+		else
+		{
+			TouchMouseMove(x, y);
+		}
+	}
+
+	void TouchFingerUp(const SDL_TouchFingerEvent &tf)
+	{
+		int x, y;
+		TouchToLogical(tf.x, tf.y, x, y);
+		if (touchState.gesture)
+		{
+			// first release ends the gesture; a quick, still two-finger
+			// press is a tap -> right click where the first finger landed
+			if (!touchState.gestureMoved && SDL_GetTicks() - touchState.gestureStartTime < touchTapMaxMs)
+			{
+				auto &f0 = touchState.fingers[0];
+				TouchMouseDown(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
+				TouchMouseUp(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
+			}
+			touchState.gesture = false;
+			// Whichever finger is still down stays consumed until it is
+			// released; compact it into slot 0 so the single-finger logic
+			// below (and TouchUpdate) only ever has to look there.
+			TouchFinger remaining;
+			bool haveRemaining = false;
+			for (auto &f : touchState.fingers)
+			{
+				if (f.active && f.id != tf.fingerId)
+				{
+					remaining = f;
+					haveRemaining = true;
+				}
+				f.active = false;
+			}
+			if (haveRemaining)
+			{
+				remaining.consumed = true;
+				touchState.fingers[0] = remaining;
+				touchState.fingerCount = 1;
+			}
+			else
+			{
+				touchState.fingerCount = 0;
+			}
+			return;
+		}
+		for (auto &f : touchState.fingers)
+		{
+			if (!f.active || f.id != tf.fingerId)
+			{
+				continue;
+			}
+			f.x = x;
+			f.y = y;
+			if (f.dragging)
+			{
+				TouchMouseMove(x, y);
+				TouchMouseUp(x, y, SDL_BUTTON_LEFT);
+				f.dragging = false;
+				TouchSetAutoZoom(false);
+			}
+			else if (!f.consumed)
+			{
+				// a tap: press and release in place
+				TouchMouseDown(x, y, SDL_BUTTON_LEFT);
+				TouchMouseUp(x, y, SDL_BUTTON_LEFT);
+			}
+			f.active = false;
+			touchState.fingerCount = 0;
+			return;
+		}
+	}
+
+	// Called every frame from EngineProcess: turns a still, held finger
+	// into a long press (middle click = pick/sample element).
+	void TouchUpdate()
+	{
+		if (touchState.gesture || touchState.fingerCount != 1)
+		{
+			return;
+		}
+		auto &f = touchState.fingers[0];
+		if (!f.active || f.dragging || f.consumed)
+		{
+			return;
+		}
+		if (SDL_GetTicks() - f.downTime >= touchLongPressMs)
+		{
+			f.consumed = true;
+			TouchMouseDown(f.x, f.y, SDL_BUTTON_MIDDLE);
+			TouchMouseUp(f.x, f.y, SDL_BUTTON_MIDDLE);
+		}
+	}
+}
+#endif // TPT_IOS
+
 static void EventProcess(const SDL_Event &event)
 {
 	auto &engine = ui::Engine::Ref();
 	switch (event.type)
 	{
+#ifdef TPT_IOS
+	// [port] finger input, translated above; see CHANGES.md
+	case SDL_FINGERDOWN:
+		TouchFingerDown(event.tfinger);
+		break;
+	case SDL_FINGERMOTION:
+		TouchFingerMoved(event.tfinger);
+		break;
+	case SDL_FINGERUP:
+		TouchFingerUp(event.tfinger);
+		break;
+#endif
 	case SDL_QUIT:
 		if (ALLOW_QUIT && (engine.GetFastQuit() || engine.CloseWindow()))
 		{
@@ -451,6 +824,9 @@ std::optional<uint64_t> EngineProcess()
 	{
 		EventProcess(event);
 	}
+#ifdef TPT_IOS
+	TouchUpdate(); // [port] long-press detection for the touch layer
+#endif
 
 	std::optional<uint64_t> delay;
 	auto nowNs = GetNowNs();

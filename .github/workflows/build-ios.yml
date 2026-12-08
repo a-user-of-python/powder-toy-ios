@@ -1,0 +1,55 @@
+name: Build iOS IPA
+
+# Builds the unsigned iPadOS .ipa for The Powder Toy touch port.
+# Standard GitHub-hosted macOS runner only; no signing material is used
+# or stored anywhere in this repository.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          clang --version | head -1
+          python3 --version
+
+      - name: Install Meson and Ninja
+        run: |
+          python3 -m pip install --user meson ninja
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build dependencies for iOS
+        run: bash ios/build-deps.sh "$PWD/.ios-deps"
+
+      - name: Generate the Meson cross file
+        run: bash ios/gen-cross.sh "$PWD/.ios-cross" "$PWD/.ios-deps"
+
+      - name: Configure with Meson
+        run: >
+          meson setup build-ios
+          --cross-file .ios-cross/ios-arm64.ini
+          --buildtype=release
+          -Dhttp=false
+          -Dlua=lua5.2
+          -Dcan_install=no
+
+      - name: Build
+        run: ninja -C build-ios -v
+
+      - name: Assemble the unsigned IPA
+        run: bash ios/package-ipa.sh build-ios "$PWD/The-Powder-Toy-iOS.ipa"
+
+      - name: Upload the IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: The-Powder-Toy-iOS-unsigned-ipa
+          path: The-Powder-Toy-iOS.ipa

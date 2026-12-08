@@ -1826,14 +1826,36 @@ void GameView::DoMouseDown(int x, int y, unsigned button)
 {
 	if(introText > 50)
 		introText = 50;
+#ifdef TPT_IOS
+	// [port] Remember presses that start on the tool strip (the row of tool
+	// buttons along the bottom). The strip scrolls by following the pointer
+	// horizontally; without this, a scroll drag would also select whatever
+	// tool happens to be under the finger on release. See CHANGES.md.
+	toolStripPressActive = button == SDL_BUTTON_LEFT && y >= YRES + 1 && y < YRES + 19 && x < XRES;
+	toolStripPressX = x;
+#endif
 	if(c->MouseDown(x, y, button))
 		Window::DoMouseDown(x, y, button);
 }
 
 void GameView::DoMouseUp(int x, int y, unsigned button)
 {
+#ifdef TPT_IOS
+	// [port] If a tool-strip press turned into a horizontal scroll drag,
+	// release "nowhere" so no tool button treats it as a click.
+	bool suppressToolClick = toolStripPressActive && std::abs(x - toolStripPressX) > 10;
+	toolStripPressActive = false;
+	if(c->MouseUp(x, y, button, GameController::mouseUpNormal))
+	{
+		if (suppressToolClick)
+			Window::DoMouseUp(x, WINDOWH + 100, button);
+		else
+			Window::DoMouseUp(x, y, button);
+	}
+#else
 	if(c->MouseUp(x, y, button, GameController::mouseUpNormal))
 		Window::DoMouseUp(x, y, button);
+#endif
 }
 
 void GameView::DoMouseWheel(int x, int y, int d)

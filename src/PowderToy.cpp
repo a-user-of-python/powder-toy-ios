@@ -271,6 +271,15 @@ int Main(int argc, char *argv[])
 		return 1;
 	}
 
+#ifdef TPT_IOS
+	// [port] Touch input is translated by hand in PowderToySDL.cpp, so stop
+	// SDL from also synthesising mouse events out of touches (and touches
+	// out of mouse events); otherwise every input would arrive twice.
+	// See CHANGES.md.
+	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+	SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+#endif
+
 	Platform::originalCwd = Platform::GetCwd();
 
 	using Argument = std::optional<ByteString>;

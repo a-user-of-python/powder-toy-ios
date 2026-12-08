@@ -1,0 +1,80 @@
+# The Powder Toy — iPadOS touch port (unofficial)
+
+This repository is an **unofficial port** of [The Powder Toy](https://github.com/The-Powder-Toy/The-Powder-Toy)
+(upstream release **v100.1.400**) to iPadOS, adapted for touch. It is the
+real game — upstream's C++/SDL2 codebase — not a recreation. The whole
+work is licensed under the GNU General Public License v3 (see `LICENSE`).
+All changes relative to upstream are listed in `CHANGES.md`.
+
+## Installing
+
+The GitHub Actions workflow builds an **unsigned** `.ipa`. Unsigned IPAs
+cannot be installed by simply tapping them; they need a sideloading tool
+that re-signs the app with your own Apple ID (for example AltStore /
+SideStore-style tooling):
+
+1. Open the repository's **Actions** tab and pick the latest successful
+   *Build iOS IPA* run.
+2. Download the `The-Powder-Toy-iOS-unsigned-ipa` artifact and unzip it.
+3. Install `The-Powder-Toy-iOS.ipa` with your sideloading tool of choice.
+
+## Touch controls
+
+The desktop interface expects a mouse and keyboard; the port maps touch
+onto it as follows:
+
+| Gesture | Effect |
+| --- | --- |
+| Tap | Left click (select, press buttons, place one brush stamp) |
+| Drag with one finger | Draw / drag, exactly like holding the left mouse button |
+| Drag in a scrollable dialog | Scrolls it, with momentum (upstream TouchUI panning) |
+| Drag sideways on the bottom tool strip | Scrolls the strip; does not select a tool on release |
+| Long press (hold still ~½ s) | Picks/samples the element under your finger (middle click) |
+| Two-finger tap | Right click (draws with the secondary element — the eraser by default) |
+| Pinch / spread two fingers | Changes brush size (mouse wheel); resizes the zoom window while it is up |
+| Drag with two fingers | Scrolls the panel under your fingers |
+
+While you draw, the game's zoom window (magnifier) appears and follows
+your finger so you can see the cells you are placing; it hides again when
+you lift your finger, unless you turned it on yourself.
+
+Text fields (save names, search, the console, …) raise the iOS keyboard
+as usual. Most everyday actions have on-screen buttons in the bottom bar
+(open/save, pause, options, search); some advanced keyboard shortcuts
+still require a hardware keyboard.
+
+Saves, stamps and screenshots live in the app's **Documents** folder and
+are visible in the iOS Files app.
+
+## What is different from desktop
+
+- **No online features**: this build is configured without HTTP, so the
+  online save browser, accounts and comments are unavailable. Local
+  saves and the full simulation work as on desktop.
+- Lua is 5.2 instead of LuaJIT (an upstream-supported configuration);
+  scripts written for the desktop Lua API should behave the same.
+- Links inside dialogs do nothing (there is no browser hand-off in v1).
+
+## Building
+
+CI does everything (`.github/workflows/build-ios.yml`, standard macOS
+runner). Locally on a Mac with Xcode, the same steps are:
+
+```sh
+python3 -m pip install --user meson ninja
+bash ios/build-deps.sh "$PWD/.ios-deps"          # SDL2, Lua, FFTW, libpng, jsoncpp for iOS
+bash ios/gen-cross.sh "$PWD/.ios-cross" "$PWD/.ios-deps"
+meson setup build-ios --cross-file .ios-cross/ios-arm64.ini \
+    --buildtype=release -Dhttp=false -Dlua=lua5.2 -Dcan_install=no
+ninja -C build-ios
+bash ios/package-ipa.sh build-ios "$PWD/The-Powder-Toy-iOS.ipa"
+```
+
+## Troubleshooting
+
+- *Meson cannot find a dependency* — the pkg-config wrapper only looks in
+  the deps prefix; re-run `ios/build-deps.sh` and `ios/gen-cross.sh`
+  with the same paths you pass to `meson setup`.
+- *The IPA will not install* — it is unsigned by design; it must be
+  re-signed by your sideloading tool. There are no certificates or
+  provisioning profiles in this repository.

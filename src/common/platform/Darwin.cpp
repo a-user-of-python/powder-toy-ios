@@ -9,10 +9,16 @@ namespace Platform
 
 void OpenURI(ByteString uri)
 {
+#ifdef TPT_IOS
+	// [port] iOS has no `open` command (and no shell to run it with), so
+	// links in dialogs simply do nothing in this port. See CHANGES.md.
+	(void)uri;
+#else
 	if (system(("open \"" + uri + "\"").c_str()))
 	{
 		fprintf(stderr, "cannot open URI: system(...) failed\n");
 	}
+#endif
 }
 
 long unsigned int GetTime()

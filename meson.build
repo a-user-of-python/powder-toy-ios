@@ -58,6 +58,11 @@ else
 	host_libc = 'gnu'
 endif
 
+# [port] iOS builds use a darwin/aarch64 cross file, so upstream's macOS code
+# paths above are reused; this external property (set by ios/gen-cross.sh)
+# is how the rest of the build tells iOS apart from macOS. See CHANGES.md.
+is_ios = meson.get_external_property('tpt_ios', false)
+
 static_variant = get_option('static')
 if static_variant != 'prebuilt' and host_platform == 'android'
 	warning('only prebuilt libs are supported for android')
@@ -223,6 +228,30 @@ endif
 
 project_link_args = []
 project_cpp_args = []
+
+if is_ios
+	# [port] SDL2's iOS build pulls in these frameworks, but they do not
+	# propagate through the pkg-config files Meson consumes, so link them
+	# explicitly. TPT_IOS marks the port's code changes (see CHANGES.md).
+	foreach ios_framework : [
+		'Foundation',
+		'UIKit',
+		'CoreGraphics',
+		'CoreMotion',
+		'CoreAudio',
+		'CoreVideo',
+		'QuartzCore',
+		'AudioToolbox',
+		'AVFoundation',
+		'Metal',
+		'OpenGLES',
+		'GameController',
+		'CoreHaptics',
+	]
+		project_link_args += [ '-Wl,-framework,' + ios_framework ]
+	endforeach
+	add_project_arguments('-DTPT_IOS=1', language: 'cpp')
+endif
 
 fftw_dep = dependency('fftw3f', static: is_static)
 threads_dep = dependency('threads')

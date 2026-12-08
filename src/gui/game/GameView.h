@@ -47,6 +47,11 @@ class GameView: public ui::Window
 {
 private:
 	bool isMouseDown;
+#ifdef TPT_IOS
+	// [port] tool-strip scroll-drag tracking, see GameView.cpp / CHANGES.md
+	bool toolStripPressActive = false;
+	int toolStripPressX = 0;
+#endif
 	bool skipDraw;
 	bool zoomEnabled;
 	bool zoomCursorFixed;

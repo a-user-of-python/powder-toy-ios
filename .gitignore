@@ -1,0 +1,6 @@
+.ios-deps/
+.ios-cross/
+build-ios/
+.deps-work/
+Payload/
+*.ipa

@@ -4,6 +4,7 @@
 #include "Config.h"
 #include "gui/interface/Engine.h"
 #include "gui/game/GameController.h" // [port] for the touch layer's zoom window control
+#include "gui/game/GameView.h" // [port] for the touch layer's game-view-on-top test (v100.2.2)
 #include "prefs/GlobalPrefs.h" // [port] for the touch layer's Pencil pressure setting
 #include "graphics/Graphics.h"
 #include "common/platform/Platform.h"
@@ -237,44 +238,62 @@ static void TouchViewZoomAt(float newZoom, float anchorNx, float anchorNy)
 	GameController::Ref().ZoomViewAt(newZoom, { u, v });
 }
 
-// Pan by a normalised midpoint delta (a two-finger drag): the sim
-// content under the midpoint tracks the midpoint. The delta is
-// converted to frame pixels through the base capture and forwarded
-// to the game-side view, which applies its own zoom scaling.
-static void TouchViewPanBy(float dNx, float dNy)
+// [port v100.2.2] One continuous camera pan, shared by the one-finger
+// camera drag and the two-finger gesture's midpoint motion: the sim
+// content under the fingers tracks the fingers. The delta (normalised
+// window units) is converted to frame pixels through the base capture,
+// then spent in order:
+//   1. zoomed in, the view pans (GameModel::PanViewBy) — as much of
+//      the delta as the view's clamp allows;
+//   2. whatever is left over — all of it at zoom 1 — travels the
+//      chunked world's camera, so a pan that reaches the zoomed
+//      view's edge continues seamlessly into world travel.
+// The world origin only ever moves in whole CELL steps
+// (GameModel::SetWorldOrigin snaps it to CELL multiples), so the
+// world half is fed through a remainder accumulator: the unspent
+// fraction of a step is kept for the next call instead of being
+// silently rounded away by the snap. (v100.2.0's travel path passed
+// raw cell deltas through the snap and lost up to CELL-1 cells of
+// nearly every motion event, which made slow drags barely travel —
+// part of the fifth device verdict's "panning is buggy".)
+static float touchCamRemX = 0.0f, touchCamRemY = 0.0f; // world cells, sub-step remainder
+static void TouchCameraShiftWorld(float cellsX, float cellsY)
+{
+	touchCamRemX += cellsX;
+	touchCamRemY += cellsY;
+	int stepX = int(touchCamRemX / CELL) * CELL;
+	int stepY = int(touchCamRemY / CELL) * CELL;
+	if (stepX || stepY)
+	{
+		touchCamRemX -= float(stepX);
+		touchCamRemY -= float(stepY);
+		GameController::Ref().PanWorldCamera(stepX, stepY);
+	}
+}
+
+static void TouchCameraPanBy(float dNx, float dNy)
 {
 	if (!touchBaseValid)
 	{
 		return;
 	}
-	GameController::Ref().PanViewBy({
-		dNx * float(touchBaseOutW) / touchBaseScaleX,
-		dNy * float(touchBaseOutH) / touchBaseScaleY
-	});
-}
-
-// [port] World travel at zoom 1 (v100.2.0): the same two-finger drag
-// moves the chunked world's camera, content following the fingers.
-// Sub-cell motion accumulates so slow drags still travel. Zoomed,
-// the drag pans the view instead (GameModel::PanViewBy above), so
-// this runs only at zoom 1 — the zoom is the game-side one now.
-static float touchWorldPanRemX = 0.0f, touchWorldPanRemY = 0.0f;
-static void TouchWorldPanBy(float dNx, float dNy)
-{
-	if (!touchBaseValid || GameController::Ref().GetViewZoom() > 1.0f)
+	float dfx = dNx * float(touchBaseOutW) / touchBaseScaleX;
+	float dfy = dNy * float(touchBaseOutH) / touchBaseScaleY;
+	float zoom = GameController::Ref().GetViewZoom();
+	if (zoom > 1.0f)
 	{
-		return;
+		auto before = GameController::Ref().GetViewPan();
+		GameController::Ref().PanViewBy({ dfx, dfy });
+		auto after = GameController::Ref().GetViewPan();
+		// PanViewBy consumed (before - after) cells of pan; in frame
+		// pixels that is the consumed part of the delta. The rest
+		// travels the world below.
+		dfx -= (before.X - after.X) * zoom;
+		dfy -= (before.Y - after.Y) * zoom;
 	}
-	touchWorldPanRemX -= dNx * float(touchBaseOutW) / touchBaseScaleX;
-	touchWorldPanRemY -= dNy * float(touchBaseOutH) / touchBaseScaleY;
-	int dx = int(touchWorldPanRemX);
-	int dy = int(touchWorldPanRemY);
-	if (dx || dy)
-	{
-		touchWorldPanRemX -= float(dx);
-		touchWorldPanRemY -= float(dy);
-		GameController::Ref().PanWorldCamera(dx, dy);
-	}
+	// Content follows the fingers: the camera moves against the
+	// finger delta, expressed in world cells at the current zoom.
+	TouchCameraShiftWorld(-dfx / zoom, -dfy / zoom);
 }
 
 static void TouchViewReset()
@@ -671,15 +690,35 @@ void SDLSetScreen()
 // input share one transform by construction; see the block above
 // blit() for the details and for the v100.1.1 mismatch this replaced.
 //
-//   tap              -> left click
-//   drag             -> left-button drag (draws in the simulation, drags
-//                       scroll panels via the upstream TouchUI panning,
-//                       scrolls the tool strip via its mouse-position logic)
-//   long press       -> middle click (picks/samples the element under the
-//                       finger; the desktop middle-click behaviour)
-//   two-finger tap   -> right click (draws with the secondary element,
-//                       the eraser by default)
-//   two-finger double tap -> reset the view to full size (zoom 1)
+// Port v100.2.2 (fifth device verdict) split the two pointer kinds by
+// job, after every attempt to share one path leaked: a finger drag
+// meant to move the camera kept crossing the press-decision radius
+// and placing elements instead. Now the routing is structural — a
+// touch classified as a finger whose touchdown is inside the sim rect
+// (with the game view on top; a dialog or menu window makes every
+// touch a UI touch) is a CAMERA stroke: it is latched as one at the
+// press decision and from then on feeds only the camera. No finger
+// event in the sim area is ever translated into an engine mouse
+// event, under any classification, threshold or timing:
+//
+//   one-finger drag in the simulation area
+//                    -> camera pan, and nothing else: the content
+//                       tracks the finger — at zoom 1 the drag travels
+//                       the chunked world camera; zoomed in, it pans
+//                       the zoomed view and, at the view's edge,
+//                       continues into world travel (one continuous
+//                       motion, TouchCameraPanBy)
+//   one-finger tap in the simulation area
+//                    -> nothing (no tap-to-place)
+//   one-finger hold in the simulation area
+//                    -> nothing (no finger long-press pick; the pick
+//                       is the Pencil's, below)
+//   tap outside the simulation area
+//                    -> left click (buttons, palette, menus, dialogs)
+//   drag outside the simulation area
+//                    -> left-button drag (scrolls panels via the
+//                       upstream TouchUI panning, scrolls the tool
+//                       strip via its mouse-position logic)
 //   pinch in the simulation area
 //                    -> zoom the view (1x-8x), centred on the pinch
 //                       midpoint: the game point under the fingers
@@ -687,33 +726,41 @@ void SDLSetScreen()
 //                       the pinch no longer resizes the brush; brush
 //                       size is set in the game's own brush menu.
 //   two-finger drag in the simulation area
-//                    -> pan the zoomed view; at zoom 1 there is no view
-//                       pan, so the drag travels the chunked world
-//                       camera instead (port v100.2.0): the world
-//                       content follows the fingers
+//                    -> pan the camera (same continuous pan as the
+//                       one-finger drag), alongside any pinch
+//   two-finger tap   -> nothing on its own; a second two-finger tap
+//                       within 400 ms (a double tap) resets the view
+//                       to full size (zoom 1). Before v100.2.2 a single
+//                       two-finger tap right-clicked (drew with the
+//                       secondary element); that placement path is
+//                       gone with the rest of finger placement.
 //   pinch / two-finger drag starting outside the simulation area
 //                    -> mouse wheel at the midpoint, as before (scrolls
 //                       panels and menus; the view does not move)
 //
-// While a one-finger drag draws in the simulation, the game's own zoom
-// window (the desktop magnifier) is switched on and follows the finger, so
-// the finger does not hide the exact cells being placed; it is switched
-// back off when the stroke ends, unless the user had it on already.
+// A stroke's routing is decided once, at the press decision in
+// TouchFingerMoved / TouchFingerUp / TouchUpdate, from the pressure
+// classification and the touchdown point at that moment, and then
+// latched: a stroke that begins as a finger stays camera-only in the
+// sim area even if it later reports pressure, and a Pencil stroke
+// never pans the camera.
 //
 // Apple Pencil: SDL2's UIKit backend reports the Pencil as a DIRECT touch
 // device, exactly like a finger (SDL_GetTouchDeviceType cannot tell them
 // apart), but it forwards the raw UITouch.force as the event pressure —
 // and on iPad a finger always reports force 0 while a Pencil reports its
 // real force. A slot that reports pressure is therefore treated as a
-// Pencil. A Pencil is a full pointing device, exactly like a finger: a
-// tap is a click anywhere (palette, buttons, dialogs), delivered at the
-// exact tip-down position, and a stroke presses at the exact tip-down
-// position and draws from there. The finger magnifier is never switched
-// on for it, and, if the Touch.PencilPressureBrush pref is enabled, its
-// pressure drives the brush size for the duration of the stroke. The one
-// difference from a finger is a smaller hold radius (see TouchFingerMoved
-// for how a press is decided between tap, hold and drag, and why the
-// radius must not be zero).
+// Pencil. The Pencil is the drawing tool and a full pointing device:
+// a tap is a click anywhere (palette, buttons, dialogs), delivered at
+// the exact tip-down position; a stroke presses at the exact tip-down
+// position and draws from there, at any view zoom; a long press picks
+// /samples the element under the tip (the desktop middle-click
+// behaviour). The finger magnifier is never switched on for it, and,
+// if the Touch.PencilPressureBrush pref is enabled, its pressure
+// drives the brush size for the duration of the stroke. Its one
+// difference from a mouse is a smaller hold radius (see
+// TouchFingerMoved for how a press is decided between tap, hold and
+// drag, and why the radius must not be zero).
 //
 // See CHANGES.md.
 namespace
@@ -735,9 +782,12 @@ namespace
 		bool active = false;
 		bool dragging = false; // a left-button press is currently held for this finger
 		bool consumed = false; // long press fired, or this finger is a gesture leftover
+		bool camera = false;   // [port v100.2.2] latched camera stroke: a finger in the sim area; feeds only the camera, never the engine
+		bool startInSim = false; // [port v100.2.2] the touchdown was inside the sim rect with the game view on top (see TouchFingerDown)
 		int startX = 0, startY = 0; // logical coordinates
 		int x = 0, y = 0;           // logical coordinates
 		float nx = 0, ny = 0;       // normalised window position (0..1)
+		float startNx = 0, startNy = 0; // normalised touchdown position (camera pan measures from here at the latch)
 		Uint32 downTime = 0;
 		bool isPencil = false; // latched once this slot reports pressure (see TouchNotePressure)
 		float pressure = 0;    // last raw UITouch.force reported for this slot
@@ -771,6 +821,18 @@ namespace
 
 	// TouchToLogical is defined above blit(), next to the shared
 	// display/input transform it converts through.
+
+	// [port v100.2.2] Whether the game view is the window on top. When
+	// a dialog, menu or activity window is up instead, every touch is
+	// a UI touch wherever it lands: the sim rect test that routes
+	// fingers to the camera only applies to the bare game view. (The
+	// game's own palette lives outside the sim rect — the tool strip
+	// at x >= XRES, the bottom bar at y >= YRES — so nothing the game
+	// view itself shows inside the rect is a UI target.)
+	bool TouchGameViewOnTop()
+	{
+		return ui::Engine::Ref().GetWindow() == GameController::Ref().GetView();
+	}
 
 	void TouchMouseDown(int x, int y, unsigned button)
 	{
@@ -899,7 +961,13 @@ namespace
 		if (f.startX < XRES && f.startY < YRES && !f.isPencil)
 		{
 			// drawing in the simulation: bring up the magnifier (fingers
-			// only; a Pencil tip is exact and gets no magnifier)
+			// only; a Pencil tip is exact and gets no magnifier).
+			// Since v100.2.2 this no longer fires for any touch stroke:
+			// a finger that starts in the sim area is a camera stroke
+			// and never reaches this function, and a Pencil is excluded
+			// by the test itself. The guard stays as the rule it states
+			// (a real mouse is unaffected either way; it never comes
+			// through here).
 			TouchSetAutoZoom(true);
 		}
 		TouchBeginPressureBrush(f);
@@ -963,8 +1031,13 @@ namespace
 			f.active = true;
 			f.startX = f.x = x;
 			f.startY = f.y = y;
-			f.nx = tf.x;
-			f.ny = tf.y;
+			f.nx = f.startNx = tf.x;
+			f.ny = f.startNy = tf.y;
+			// [port v100.2.2] Where this stroke may route is decided
+			// from the touchdown: inside the sim rect, with the game
+			// view on top, a finger is camera-only (see the header
+			// comment). Decided here, used at the press decision.
+			f.startInSim = x >= 0 && x < XRES && y >= 0 && y < YRES && TouchGameViewOnTop();
 			f.downTime = SDL_GetTicks();
 			TouchNotePressure(f, tf.pressure);
 			touchState.fingerCount = 1;
@@ -981,8 +1054,8 @@ namespace
 			f1.consumed = true;
 			f1.startX = f1.x = x;
 			f1.startY = f1.y = y;
-			f1.nx = tf.x;
-			f1.ny = tf.y;
+			f1.nx = f1.startNx = tf.x;
+			f1.ny = f1.startNy = tf.y;
 			f1.downTime = SDL_GetTicks();
 			TouchNotePressure(f1, tf.pressure);
 			touchState.fingerCount = 2;
@@ -996,10 +1069,12 @@ namespace
 			// A gesture that starts in the simulation area drives the
 			// view (pinch zooms, drag pans); one that starts outside
 			// it (the tool strip, the menus) keeps the wheel behaviour
-			// it had before the view could zoom.
+			// it had before the view could zoom. With a dialog or menu
+			// window on top, every gesture is a UI gesture (wheel),
+			// wherever its midpoint lands.
 			int midX = (f0.startX + f1.startX) / 2;
 			int midY = (f0.startY + f1.startY) / 2;
-			touchState.gestureZoom = midX >= 0 && midX < XRES && midY >= 0 && midY < YRES;
+			touchState.gestureZoom = midX >= 0 && midX < XRES && midY >= 0 && midY < YRES && TouchGameViewOnTop();
 			touchState.gestureStartDist = touchState.gestureLastDistF = TouchFingerDistancePoints();
 			touchState.gestureStartMidNx = touchState.gestureLastMidNx = (f0.nx + f1.nx) / 2.0f;
 			touchState.gestureStartMidNy = touchState.gestureLastMidNy = (f0.ny + f1.ny) / 2.0f;
@@ -1027,6 +1102,7 @@ namespace
 		{
 			return;
 		}
+		float prevNx = finger->nx, prevNy = finger->ny; // [port v100.2.2] for the camera pan delta
 		finger->x = x;
 		finger->y = y;
 		finger->nx = tf.x;
@@ -1040,10 +1116,12 @@ namespace
 			{
 				// View gesture: spread/pinch zooms about the midpoint
 				// (the game point under it stays under it), and the
-				// midpoint's own movement pans. Nothing is forwarded
-				// to the engine; whether this was really a zoom/pan
-				// or just a fat two-finger tap is decided by how far
-				// things moved, in TouchFingerUp.
+				// midpoint's own movement pans the camera — the one
+				// continuous pan (view first, then world travel at
+				// its edge or at zoom 1). Nothing is forwarded to the
+				// engine; whether this was really a zoom/pan or just
+				// a fat two-finger tap is decided by how far things
+				// moved, in TouchFingerUp.
 				float midNx = (f0.nx + f1.nx) / 2.0f;
 				float midNy = (f0.ny + f1.ny) / 2.0f;
 				float dist = TouchFingerDistancePoints();
@@ -1051,8 +1129,7 @@ namespace
 				{
 					TouchViewZoomAt(GameController::Ref().GetViewZoom() * dist / touchState.gestureLastDistF, midNx, midNy);
 				}
-				TouchViewPanBy(midNx - touchState.gestureLastMidNx, midNy - touchState.gestureLastMidNy);
-				TouchWorldPanBy(midNx - touchState.gestureLastMidNx, midNy - touchState.gestureLastMidNy);
+				TouchCameraPanBy(midNx - touchState.gestureLastMidNx, midNy - touchState.gestureLastMidNy);
 				if (touchState.gestureStartDist > 0.0f)
 				{
 					float drift = std::fabs(dist / touchState.gestureStartDist - 1.0f);
@@ -1113,6 +1190,15 @@ namespace
 		{
 			return;
 		}
+		if (finger->camera)
+		{
+			// [port v100.2.2] A camera stroke: the finger's motion is
+			// spent on the camera, all of it, and nothing reaches the
+			// engine. This branch is the whole guarantee — a latched
+			// camera finger has no path to a mouse event below.
+			TouchCameraPanBy(finger->nx - prevNx, finger->ny - prevNy);
+			return;
+		}
 		if (!finger->dragging)
 		{
 			// A press stays undecided until it is released (a tap),
@@ -1146,11 +1232,30 @@ namespace
 			// TouchBeginDrag presses at the recorded start point and
 			// moves to the current point, so no drawn content or pan
 			// displacement is lost to the deferral.
+			//
+			// [port v100.2.2] This radius crossing is also the routing
+			// decision for the whole stroke, made once and latched:
+			// a press classified as a finger (no pressure yet) that
+			// started inside the sim area becomes a CAMERA stroke —
+			// it pans, measured from the touchdown point so the
+			// deferred motion is spent in full — and never becomes a
+			// mouse drag, even if pressure (a Pencil classification)
+			// arrives later. Everything else becomes a mouse drag as
+			// before: a Pencil anywhere, and a finger outside the
+			// sim area (scroll panels, the tool strip).
 			int radius = finger->isPencil ? touchPencilHoldRadius : touchHoldRadius;
 			int dx = finger->x - finger->startX, dy = finger->y - finger->startY;
 			if (dx * dx + dy * dy >= radius * radius)
 			{
-				TouchBeginDrag(*finger);
+				if (!finger->isPencil && finger->startInSim)
+				{
+					finger->camera = true;
+					TouchCameraPanBy(finger->nx - finger->startNx, finger->ny - finger->startNy);
+				}
+				else
+				{
+					TouchBeginDrag(*finger);
+				}
 			}
 		}
 		else
@@ -1167,10 +1272,12 @@ namespace
 		if (touchState.gesture)
 		{
 			// First release ends the gesture. A quick, still two-finger
-			// press is a tap -> right click where the first finger
-			// landed — unless it is the second such tap in quick
-			// succession, which is a double tap and resets the view
-			// instead (and does not right-click). A gesture that
+			// press is a tap: on its own it does nothing ([port
+			// v100.2.2] — before this version it right-clicked where
+			// the first finger landed, drawing with the secondary
+			// element; finger placement is gone), but it arms the
+			// tap pairing, and a second such tap in quick succession
+			// is a double tap and resets the view. A gesture that
 			// zoomed or panned is neither, and breaks any tap pairing.
 			if (!touchState.gestureMoved && SDL_GetTicks() - touchState.gestureStartTime < touchTapMaxMs)
 			{
@@ -1182,9 +1289,6 @@ namespace
 				}
 				else
 				{
-					auto &f0 = touchState.fingers[0];
-					TouchMouseDown(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
-					TouchMouseUp(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
 					touchState.lastTwoFingerTapTime = now;
 				}
 			}
@@ -1229,7 +1333,12 @@ namespace
 			}
 			f.x = x;
 			f.y = y;
-			if (f.dragging)
+			if (f.camera)
+			{
+				// [port v100.2.2] A camera stroke ends silently: no
+				// click, no placement, nothing for the engine.
+			}
+			else if (f.dragging)
 			{
 				TouchMouseMove(x, y);
 				TouchMouseUp(x, y, SDL_BUTTON_LEFT);
@@ -1239,16 +1348,28 @@ namespace
 			}
 			else if (!f.consumed)
 			{
-				// a tap: press and release in place, with no mouse motion
-				// in between, so the upstream click machinery (down and
-				// up on the same component, pointer never leaving it)
-				// fires exactly as for a mouse click. A Pencil tap is
-				// delivered at the exact tip-down position; a finger tap
-				// at the release position (a fingertip has no exact point).
-				int tx = f.isPencil ? f.startX : x;
-				int ty = f.isPencil ? f.startY : y;
-				TouchMouseDown(tx, ty, SDL_BUTTON_LEFT);
-				TouchMouseUp(tx, ty, SDL_BUTTON_LEFT);
+				if (!f.isPencil && f.startInSim)
+				{
+					// [port v100.2.2] A finger tap in the simulation
+					// area does nothing: fingers are camera-only
+					// there. (A tap that latched the Pencil
+					// classification on the way — pressure reported
+					// while held — is a Pencil tap and clicks below,
+					// at the exact tip-down position.)
+				}
+				else
+				{
+					// a tap: press and release in place, with no mouse motion
+					// in between, so the upstream click machinery (down and
+					// up on the same component, pointer never leaving it)
+					// fires exactly as for a mouse click. A Pencil tap is
+					// delivered at the exact tip-down position; a finger tap
+					// at the release position (a fingertip has no exact point).
+					int tx = f.isPencil ? f.startX : x;
+					int ty = f.isPencil ? f.startY : y;
+					TouchMouseDown(tx, ty, SDL_BUTTON_LEFT);
+					TouchMouseUp(tx, ty, SDL_BUTTON_LEFT);
+				}
 			}
 			f.active = false;
 			touchState.fingerCount = 0;
@@ -1256,12 +1377,21 @@ namespace
 		}
 	}
 
-	// Called every frame from EngineProcess: turns a held finger into a
+	// Called every frame from EngineProcess: turns a held press into a
 	// long press (middle click = pick/sample element). A press reaches
 	// this only if it never left the hold radius (see TouchFingerMoved):
 	// wander inside the radius is the natural settle and tremble of a
 	// held finger, not the start of a drag, and it does not reset the
 	// hold timer, which runs from the touchdown time.
+	//
+	// [port v100.2.2] In the sim area the pick is the Pencil's alone: a
+	// held finger there is a camera stroke that happens to be
+	// stationary, and firing a middle click for it would be finger
+	// placement by another name. The guard is on the classification at
+	// the moment of the check, so a press that starts feather-light
+	// and latches the Pencil classification while held still gets its
+	// pick when the hold time elapses. Outside the sim area nothing
+	// changes: a held finger keeps the middle-click behaviour it had.
 	void TouchUpdate()
 	{
 		if (touchState.gesture || touchState.fingerCount != 1)
@@ -1270,6 +1400,10 @@ namespace
 		}
 		auto &f = touchState.fingers[0];
 		if (!f.active || f.dragging || f.consumed)
+		{
+			return;
+		}
+		if (f.camera || (!f.isPencil && f.startInSim))
 		{
 			return;
 		}

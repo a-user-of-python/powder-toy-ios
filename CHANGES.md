@@ -478,3 +478,70 @@ the world model are untouched in kind):
   origin). The active box can reach 5×5 chunks in rare camera
   alignments under the smaller pitch; the resident budget yields to
   the box in that case, as documented in `ChunkWorld.h`.
+
+## Port v100.2.2 — fingers are the camera; the Pencil draws (fifth device test)
+
+The device verdict on v100.2.1: panning with fingers was still
+buggy — a finger drag meant to move the camera kept placing
+elements. Every earlier build had shared one press path between
+"move the camera" and "draw", separated only by thresholds and
+timing, and the separation kept leaking. This version removes the
+shared path. All changes are in the touch layer
+(`src/PowderToySDL.cpp`) unless noted; the engine, the view mapping
+and the chunked world are untouched in kind.
+
+- **Fingers are camera-only in the simulation area.** A touch
+  classified as a finger (no pressure reported) whose touchdown is
+  inside the sim rect — with the game view on top; when a dialog,
+  menu or activity window is up, every touch is a UI touch wherever
+  it lands — is routed to the camera and latched there at the press
+  decision (the hold-radius crossing in `TouchFingerMoved`):
+  - a one-finger drag pans the camera (below) and nothing else;
+  - a one-finger tap does nothing (no tap-to-place);
+  - a one-finger hold does nothing (no finger long-press pick);
+  - a single two-finger tap does nothing (the right-click /
+    secondary-element placement it used to synthesise is gone); a
+    second quick two-finger tap still resets the view, which is a
+    camera action.
+  A latched camera stroke has no path to an engine mouse event:
+  `TouchFingerMoved` spends its motion on the camera and returns,
+  `TouchFingerUp` ends it silently, and `TouchUpdate` never fires
+  the long-press pick for it. The routing is decided once per
+  stroke, from the classification and touchdown at the decision
+  moment, and then latched: a stroke that begins as a finger stays
+  camera-only even if it later reports pressure, and a Pencil
+  stroke never pans.
+- **The Pencil is the drawing tool, unchanged.** Exact tip
+  placement and drawing at any view zoom, taps as clicks everywhere
+  (palette, buttons, dialogs), long-press pick/sample, and the
+  optional pressure-brush pref all behave exactly as in v100.2.1.
+  Classification is still the pressure latch; a press that starts
+  feather-light and latches the Pencil classification while held
+  still gets its long-press pick, and one that latches it before
+  the press decision draws.
+- **One continuous camera pan.** The one-finger drag and the
+  two-finger gesture's midpoint motion now share one pan
+  (`TouchCameraPanBy`): the delta is spent first on the zoomed
+  view's pan (as much as its clamp allows), and the remainder
+  travels the chunked world's camera — so at zoom 1 a drag is pure
+  world travel, and zoomed in, a pan that reaches the view's edge
+  continues into world travel without lifting the finger. World
+  motion goes through a remainder accumulator that only emits whole
+  CELL steps (the world origin is snapped to CELL multiples): the
+  v100.2.0 travel path passed raw cell deltas through that snap and
+  silently lost up to 3 cells of nearly every motion event, so slow
+  drags barely travelled; now every fraction of a step is kept and
+  spent. Chunks wake and load as the camera moves, through the same
+  `PanWorldCamera` path as before. Pinch zoom anchoring (the cell
+  under the midpoint stays under it) and two-finger double-tap
+  reset are unchanged.
+- **Finger UI behaviour is unchanged.** Taps and drags outside the
+  sim area — the palette and bottom bar (which live outside the
+  rect), scroll panels, dialogs — click, select and scroll exactly
+  as in v100.2.1, and two-finger gestures that start outside the
+  sim area, or while another window is on top, still emit mouse
+  wheel steps for panels and menus. One casualty, deliberately: the
+  finger auto-magnifier (the zoom window that used to follow a
+  drawing finger) no longer engages, because fingers no longer
+  draw; the zoom window remains available from the game's own
+  controls.

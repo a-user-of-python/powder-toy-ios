@@ -36,55 +36,69 @@ portrait the image keeps its shape with bars above and below instead
 (stretching a landscape game into a portrait screen would distort it
 beyond recognition); the game remains fully usable, and input follows
 the letterboxed picture there too. The pinch zoom (see *Touch
-controls*) is a camera over this same transform in both orientations —
-the renderer state is extended with the zoom and pan, never replaced
-by a second mapping — so input stays exact at every zoom level.
+controls*) is not part of this transform: it is applied on the game
+side, where the simulation is drawn into the frame, and Pencil input
+converts back through that same game-side view mapping — never a
+second, divergent one — so placement stays exact at every zoom
+level, and the bars, menus and buttons are never scaled by it.
 
 ## Touch controls
 
 The desktop interface expects a mouse and keyboard; the port maps touch
-onto it as follows:
+onto it as follows. The split is by job (port v100.2.2): **fingers move
+the camera and work the menus; the Apple Pencil draws.** A finger in
+the simulation area can never place an element — no threshold or
+timing turns a finger stroke into drawing — so panning can never
+"leak" placement the way it could while the two shared one path.
 
 | Gesture | Effect |
 | --- | --- |
-| Tap | Left click (select, press buttons, place one brush stamp) |
-| Drag with one finger | Draw / drag, exactly like holding the left mouse button |
+| Drag with one finger in the simulation area | Moves the camera — the world follows your finger. At full view (zoom 1) the drag travels the endless world; zoomed in, it pans the zoomed view, and at the view's edge keeps going into world travel, all in one motion |
+| Tap with one finger in the simulation area | Nothing — fingers never place. Drawing is the Pencil's job |
+| Hold one finger in the simulation area | Nothing (no finger pick/sample; the long-press pick is the Pencil's) |
+| Tap with a finger outside the simulation area | Left click (select elements in the palette, press buttons) |
+| Drag with a finger outside the simulation area | Drag, exactly like holding the left mouse button |
 | Drag in a scrollable dialog | Scrolls it, with momentum (upstream TouchUI panning) |
 | Drag sideways on the bottom tool strip | Scrolls the strip; does not select a tool on release |
-| Long press (hold ~½ s; small wobbles are fine) | Picks/samples the element under your finger — it becomes your selected element, as on desktop with a middle click (watch the selected element in the bottom bar change) |
-| Two-finger tap | Right click (draws with the secondary element — the eraser by default) |
-| Two-finger double tap | Resets the view to full size (undoes any pinch zoom and pan) |
+| Long press with the Pencil (hold ~½ s; small wobbles are fine) | Picks/samples the element under the tip — it becomes your selected element, as on desktop with a middle click (watch the selected element in the bottom bar change) |
 | Pinch / spread two fingers in the simulation area | Zooms the view in/out (1×–8×), centred on the pinch midpoint — the cells under your fingers stay under your fingers |
-| Drag with two fingers in the simulation area | Pans the zoomed view; at full view (zoom 1) it travels the infinite world instead — the world follows your fingers |
+| Drag with two fingers in the simulation area | Pans the camera, like the one-finger drag (and pinches at the same time if the spacing changes) |
+| Two-finger tap | Nothing on its own |
+| Two-finger double tap | Resets the view to full size (undoes any pinch zoom and pan) |
 | Pinch / drag with two fingers outside the simulation area | Mouse wheel: scrolls the panel or menu under your fingers |
+
+While a dialog or menu window is open, every touch counts as a UI
+touch wherever it lands — the camera routing above applies only to
+the bare simulation view.
 
 **Zooming the view.** Pinching in the simulation area zooms the
 simulation only — from 1× to 8×, so individual cells can be made big
 enough to edit precisely — while the tool strip, the bottom bar and
 every menu stay at their normal size and keep working exactly as at
-full view. Drag with two fingers to pan while zoomed; double-tap with
-two fingers to return to the full view. Zooming is purely a view
-change: the simulation grid, saves and element behaviour are
-unaffected, and drawing (finger or Pencil) lands on the exact cell
-shown under the tip at any zoom level — the picture and the input use
-one and the same conversion, applied where the simulation is drawn
-into the frame (port v100.2.1; before that the zoom scaled the whole
-screen, menus included). Note that the pinch **no longer changes the
-brush size** (it did before port v100.1.4); brush size is set in the
-game's own brush menu, or by the optional Pencil pressure setting
-below.
+full view. Drag with one finger (or two) to pan while zoomed;
+double-tap with two fingers to return to the full view. Zooming is
+purely a view change: the simulation grid, saves and element
+behaviour are unaffected, and drawing with the Pencil lands on the
+exact cell shown under the tip at any zoom level — the picture and
+the input use one and the same conversion, applied where the
+simulation is drawn into the frame (port v100.2.1; before that the
+zoom scaled the whole screen, menus included). Note that the pinch
+**no longer changes the brush size** (it did before port v100.1.4);
+brush size is set in the game's own brush menu, or by the optional
+Pencil pressure setting below.
 
-While you draw, the game's zoom window (magnifier) appears and follows
-your finger so you can see the cells you are placing; it hides again when
-you lift your finger, unless you turned it on yourself.
+The game's zoom window (magnifier) no longer pops up on its own:
+fingers move the camera instead of drawing, and the Pencil draws
+exactly at its tip. You can still switch the zoom window on from the
+game's own controls if you want it.
 
 ## The infinite world (port v100.2.0)
 
 The world is no longer one 612×384 screen. It is an unbounded grid of
 screens ("chunks"); the classic screen is the chunk at the origin, and
 everything you build there behaves as it always did. Travel by dragging
-with two fingers at full view (or Shift+arrow keys on a hardware
-keyboard): new chunks appear as you arrive, particles, fire, heat and
+with one finger at full view (two fingers work too, or Shift+arrow keys
+on a hardware keyboard): new chunks appear as you arrive, particles, fire, heat and
 air cross the borders between chunks, and chunks far behind you fall
 asleep and stop simulating until you come back. The chunks tile
 seamlessly: each contributes its living interior (604×376 cells — the
@@ -126,15 +140,22 @@ scrolling, dialogs — and is treated specially in the simulation view:
   it forwards the Pencil's real pressure while a finger on iPad always
   reports zero pressure. The port uses that: a touch that reports
   pressure is handled as a Pencil. A completely feather-light Pencil
-  stroke that never registers force is handled as a finger until it does.
+  stroke that never registers force is handled as a finger until it
+  does — and routing is decided once per stroke, so a stroke that has
+  already started moving the camera as a finger keeps doing so until
+  you lift it, even if force registers partway through.
 - **Pressure brush size (optional, off by default)**: set
   `"Touch.PencilPressureBrush": true` in the app's `powder.pref` file
   (in the Documents folder) and Pencil pressure scales the brush while
   you draw — light touch ≈ half your chosen brush size, full force ≈
   1.5×. Your chosen brush size is restored when the stroke ends.
-- Long-press pick and two-finger gestures work with the Pencil as with a
-  finger. Pencil *hover* (drawing without touching the screen) is not
-  exposed by SDL2's touch events and is not supported.
+- The long-press pick is the Pencil's alone (a finger hold in the
+  simulation area does nothing). Two-finger gestures are camera
+  gestures whichever pointer starts them: if a second finger lands
+  while the Pencil is down, the Pencil stroke ends and the gesture
+  takes over the camera. Pencil *hover* (drawing without touching
+  the screen) is not exposed by SDL2's touch events and is not
+  supported.
 
 Text fields (save names, search, the console, …) raise the iOS keyboard
 as usual. Most everyday actions have on-screen buttons in the bottom bar

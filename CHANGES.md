@@ -201,3 +201,38 @@ Changed in `src/PowderToySDL.cpp` (all inside `#ifdef TPT_IOS`):
   in the game's own 612×384 space. Portrait keeps the letterbox
   (a ~2.3× vertical stretch would be required to fill it); the game
   remains fully usable in portrait.
+
+## Port v100.1.2 — fix from the second device test
+
+Changed in `src/PowderToySDL.cpp` (all inside `#ifdef TPT_IOS`):
+
+- **The finger long-press pick now actually fires.** In the first two
+  builds a press turned into a drag after only 6 logical px of movement
+  (3 for a Pencil). A real fingertip's contact centroid migrates by
+  millimetres as the finger settles after touchdown — 6 logical px is
+  about 2.2 mm on an 11″ iPad — and trembles while held, so a genuine
+  hold crossed the drag threshold long before the 450 ms hold time
+  elapsed. The press then latched into a (usually invisible) draw
+  stroke, and the long-press check, which only runs on a press that
+  never started dragging, could never fire: holding a finger on an
+  element never sampled it. A press is now undecided until it is
+  released, held, or has wandered at least a *hold radius* from the
+  touchdown point — 12 logical px for a finger (about 4.4 mm), 6 for a
+  Pencil (its tip has no settle transient). Wander inside the radius
+  forwards no mouse events and does not reset or pre-empt the hold
+  timer, which still runs from the touchdown time; once a drag does
+  begin it still presses retroactively at the touchdown point, so no
+  drawn content or scroll displacement is lost to the deferral. This
+  supersedes the threshold figures in the v100.1.1 entry above (the
+  v100.1.1 click-integrity fix is unchanged in kind: below the radius,
+  still no motion is forwarded during a press, so taps — finger or
+  Pencil — still synthesise clean clicks).
+- **The pick is delivered at the touchdown point.** The long press
+  previously sent its middle click at wherever the contact centroid
+  had settled, which could be a few px from the element the user aimed
+  at and could sample a neighbouring element, or nothing. It now fires
+  at the recorded touchdown position, like a Pencil tap. The down/up
+  pair was already a complete click for this path: upstream's sample
+  tool acts on the mouse-down (it makes the sampled element the active
+  one, visible in the bottom bar's selected-element slot), and nothing
+  on the up undoes it.

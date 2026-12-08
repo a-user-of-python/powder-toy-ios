@@ -40,7 +40,7 @@ onto it as follows:
 | Drag with one finger | Draw / drag, exactly like holding the left mouse button |
 | Drag in a scrollable dialog | Scrolls it, with momentum (upstream TouchUI panning) |
 | Drag sideways on the bottom tool strip | Scrolls the strip; does not select a tool on release |
-| Long press (hold still ~½ s) | Picks/samples the element under your finger (middle click) |
+| Long press (hold ~½ s; small wobbles are fine) | Picks/samples the element under your finger — it becomes your selected element, as on desktop with a middle click (watch the selected element in the bottom bar change) |
 | Two-finger tap | Right click (draws with the secondary element — the eraser by default) |
 | Pinch / spread two fingers | Changes brush size (mouse wheel); resizes the zoom window while it is up |
 | Drag with two fingers | Scrolls the panel under your fingers |
@@ -61,7 +61,7 @@ scrolling, dialogs — and is treated specially in the simulation view:
 - **Exact placement**: a Pencil stroke presses at the precise cell
   under the tip and draws from there. The finger aids do not apply: no
   magnifier zoom window, so nothing comes between the tip and the cell
-  being placed. (A stroke is recognised after ~3 screen pixels of
+  being placed. (A stroke is recognised after a few screen pixels of
   movement so that taps stay taps; the stroke still starts at the exact
   point where the tip touched down.)
 - **Detection**: SDL2's iOS backend reports the Pencil as a regular

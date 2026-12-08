@@ -363,14 +363,15 @@ void SDLSetScreen()
 // position and draws from there. The finger magnifier is never switched
 // on for it, and, if the Touch.PencilPressureBrush pref is enabled, its
 // pressure drives the brush size for the duration of the stroke. The one
-// difference from a finger is a smaller drag threshold (see
-// TouchFingerMoved for why the threshold must not be zero).
+// difference from a finger is a smaller hold radius (see TouchFingerMoved
+// for how a press is decided between tap, hold and drag, and why the
+// radius must not be zero).
 //
 // See CHANGES.md.
 namespace
 {
-	constexpr int touchDragThreshold = 6;    // logical px before a press becomes a drag
-	constexpr int touchPencilDragThreshold = 3; // same for a Pencil: smaller (exact tip), never 0 (see TouchFingerMoved)
+	constexpr int touchHoldRadius = 12;       // logical px a finger press may wander before it becomes a drag (see TouchFingerMoved)
+	constexpr int touchPencilHoldRadius = 6;  // same for a Pencil: smaller (its tip has no settle transient), never 0
 	constexpr Uint32 touchLongPressMs = 450; // hold time for a long press (pick)
 	constexpr Uint32 touchTapMaxMs = 350;    // max duration of a two-finger tap
 	constexpr int touchWheelStepPx = 12;     // pinch/drag distance per wheel step
@@ -676,26 +677,40 @@ namespace
 		}
 		if (!finger->dragging)
 		{
-			// A press becomes a drag only after a few logical pixels of
-			// movement, so that taps stay taps: while a press is below the
-			// threshold no mouse events are forwarded at all, and the
-			// release then synthesises a clean click (see TouchFingerUp).
-			// Forwarding motion during a tap breaks clicks throughout the
-			// upstream UI: a ScrollPanel in TouchUI mode treats a moved
-			// press as a pan and disarms its child buttons, and a Button
-			// cancels its pending click if the pointer leaves it while
-			// pressed. The Pencil threshold is smaller than the finger
-			// one because its tip is exact — but it must not be zero:
-			// with a zero threshold, every Pencil tap was turned into a
-			// drag on the first micro-motion, its motion events were
-			// forwarded, and no UI button or palette entry could be
-			// tapped with the Pencil at all (first device verdict). Once
-			// a Pencil stroke does begin, TouchBeginDrag presses at the
-			// recorded start point and moves to the current point, so no
-			// placement accuracy is lost to the threshold.
-			int threshold = finger->isPencil ? touchPencilDragThreshold : touchDragThreshold;
+			// A press stays undecided until it is released (a tap),
+			// held (a long press, see TouchUpdate) or dragged. It
+			// becomes a drag only once it has wandered at least the
+			// hold radius from the touchdown point; below the radius no
+			// mouse events are forwarded at all, so a tap's release can
+			// synthesise a clean click (see TouchFingerUp) and a hold
+			// can still become a long press. Forwarding motion during
+			// a tap breaks clicks throughout the upstream UI: a
+			// ScrollPanel in TouchUI mode treats a moved press as a
+			// pan and disarms its child buttons, and a Button cancels
+			// its pending click if the pointer leaves it while pressed
+			// (with a zero radius, every Pencil tap was turned into a
+			// drag on the first micro-motion and no UI element could
+			// be tapped with the Pencil at all — first device verdict).
+			//
+			// The radius is also what makes the long press reachable
+			// on real hardware. A fingertip's contact centroid
+			// migrates by millimetres as the finger settles after
+			// touchdown, and trembles while held; the previous radii
+			// (6 logical px for a finger, 3 for a Pencil — about
+			// 2.2 mm and 1.1 mm on an 11" iPad) were crossed by that
+			// alone long before the 450 ms hold time elapsed, the
+			// press latched into a drag, and the long press could
+			// then never fire (second device verdict: the finger pick
+			// never fired at all). The finger radius now allows about
+			// 4.4 mm of wander, comfortably above the settle-and-
+			// tremble envelope; a Pencil tip has no settle transient,
+			// so its radius can stay smaller. Once a drag does begin,
+			// TouchBeginDrag presses at the recorded start point and
+			// moves to the current point, so no drawn content or pan
+			// displacement is lost to the deferral.
+			int radius = finger->isPencil ? touchPencilHoldRadius : touchHoldRadius;
 			int dx = finger->x - finger->startX, dy = finger->y - finger->startY;
-			if (dx * dx + dy * dy >= threshold * threshold)
+			if (dx * dx + dy * dy >= radius * radius)
 			{
 				TouchBeginDrag(*finger);
 			}
@@ -783,8 +798,12 @@ namespace
 		}
 	}
 
-	// Called every frame from EngineProcess: turns a still, held finger
-	// into a long press (middle click = pick/sample element).
+	// Called every frame from EngineProcess: turns a held finger into a
+	// long press (middle click = pick/sample element). A press reaches
+	// this only if it never left the hold radius (see TouchFingerMoved):
+	// wander inside the radius is the natural settle and tremble of a
+	// held finger, not the start of a drag, and it does not reset the
+	// hold timer, which runs from the touchdown time.
 	void TouchUpdate()
 	{
 		if (touchState.gesture || touchState.fingerCount != 1)
@@ -799,8 +818,16 @@ namespace
 		if (SDL_GetTicks() - f.downTime >= touchLongPressMs)
 		{
 			f.consumed = true;
-			TouchMouseDown(f.x, f.y, SDL_BUTTON_MIDDLE);
-			TouchMouseUp(f.x, f.y, SDL_BUTTON_MIDDLE);
+			// The pick is delivered at the touchdown point — the spot
+			// the user aimed at. The live position is wherever the
+			// contact centroid has settled, which can be a few px away
+			// and could sample a neighbouring element, or nothing at
+			// all. The down/up pair is a complete click: the game's
+			// sample tool acts on the down (it sets the active element
+			// to the one under that point), and nothing on the up
+			// undoes it.
+			TouchMouseDown(f.startX, f.startY, SDL_BUTTON_MIDDLE);
+			TouchMouseUp(f.startX, f.startY, SDL_BUTTON_MIDDLE);
 		}
 	}
 }

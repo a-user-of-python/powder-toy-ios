@@ -110,6 +110,32 @@ static void CalculateMousePosition(int *x, int *y)
 void blit(pixel *vid)
 {
 	SDL_UpdateTexture(sdl_texture, nullptr, vid, WINDOWW * sizeof (Uint32));
+#ifdef TPT_IOS
+	// [port] Fill the whole iPad screen. The renderer's logical size is
+	// the game's fixed 612x384, whose aspect is wider than the iPad's
+	// display (e.g. 2360x1640), so SDL letterboxes the game image and
+	// leaves black bars. In landscape, present the texture stretched
+	// over the full renderer output instead (about a 1.11x vertical
+	// stretch on an 11" iPad). The logical size is restored before
+	// returning, so every coordinate conversion (touch, text input
+	// rects) keeps happening in the game's own 612x384 space; only the
+	// final image is stretched. In portrait the letterbox stays: a
+	// landscape game stretched into a portrait screen would need a
+	// ~2.3x vertical stretch. See CHANGES.md.
+	{
+		int outW = 0, outH = 0;
+		SDL_GetRendererOutputSize(sdl_renderer, &outW, &outH);
+		if (outW > 0 && outW >= outH && outW * WINDOWH != outH * WINDOWW)
+		{
+			SDL_RenderSetLogicalSize(sdl_renderer, 0, 0);
+			SDL_RenderClear(sdl_renderer);
+			SDL_RenderCopy(sdl_renderer, sdl_texture, nullptr, nullptr);
+			SDL_RenderPresent(sdl_renderer);
+			SDL_RenderSetLogicalSize(sdl_renderer, WINDOWW, WINDOWH);
+			return;
+		}
+	}
+#endif
 	// need to clear the renderer if there are black edges (fullscreen, or resizable window)
 	if (currentFrameOps.fullscreen || currentFrameOps.resizable)
 		SDL_RenderClear(sdl_renderer);
@@ -331,15 +357,20 @@ void SDLSetScreen()
 // apart), but it forwards the raw UITouch.force as the event pressure —
 // and on iPad a finger always reports force 0 while a Pencil reports its
 // real force. A slot that reports pressure is therefore treated as a
-// Pencil: it draws immediately (no drag threshold) at the exact tip
-// position, the finger magnifier is never switched on for it, and, if the
-// Touch.PencilPressureBrush pref is enabled, its pressure drives the
-// brush size for the duration of the stroke.
+// Pencil. A Pencil is a full pointing device, exactly like a finger: a
+// tap is a click anywhere (palette, buttons, dialogs), delivered at the
+// exact tip-down position, and a stroke presses at the exact tip-down
+// position and draws from there. The finger magnifier is never switched
+// on for it, and, if the Touch.PencilPressureBrush pref is enabled, its
+// pressure drives the brush size for the duration of the stroke. The one
+// difference from a finger is a smaller drag threshold (see
+// TouchFingerMoved for why the threshold must not be zero).
 //
 // See CHANGES.md.
 namespace
 {
 	constexpr int touchDragThreshold = 6;    // logical px before a press becomes a drag
+	constexpr int touchPencilDragThreshold = 3; // same for a Pencil: smaller (exact tip), never 0 (see TouchFingerMoved)
 	constexpr Uint32 touchLongPressMs = 450; // hold time for a long press (pick)
 	constexpr Uint32 touchTapMaxMs = 350;    // max duration of a two-finger tap
 	constexpr int touchWheelStepPx = 12;     // pinch/drag distance per wheel step
@@ -645,10 +676,24 @@ namespace
 		}
 		if (!finger->dragging)
 		{
-			// a Pencil starts drawing on the first motion event, at the
-			// exact tip position; a finger must move a few pixels first so
-			// that taps stay taps
-			int threshold = finger->isPencil ? 0 : touchDragThreshold;
+			// A press becomes a drag only after a few logical pixels of
+			// movement, so that taps stay taps: while a press is below the
+			// threshold no mouse events are forwarded at all, and the
+			// release then synthesises a clean click (see TouchFingerUp).
+			// Forwarding motion during a tap breaks clicks throughout the
+			// upstream UI: a ScrollPanel in TouchUI mode treats a moved
+			// press as a pan and disarms its child buttons, and a Button
+			// cancels its pending click if the pointer leaves it while
+			// pressed. The Pencil threshold is smaller than the finger
+			// one because its tip is exact — but it must not be zero:
+			// with a zero threshold, every Pencil tap was turned into a
+			// drag on the first micro-motion, its motion events were
+			// forwarded, and no UI button or palette entry could be
+			// tapped with the Pencil at all (first device verdict). Once
+			// a Pencil stroke does begin, TouchBeginDrag presses at the
+			// recorded start point and moves to the current point, so no
+			// placement accuracy is lost to the threshold.
+			int threshold = finger->isPencil ? touchPencilDragThreshold : touchDragThreshold;
 			int dx = finger->x - finger->startX, dy = finger->y - finger->startY;
 			if (dx * dx + dy * dy >= threshold * threshold)
 			{
@@ -721,9 +766,16 @@ namespace
 			}
 			else if (!f.consumed)
 			{
-				// a tap: press and release in place
-				TouchMouseDown(x, y, SDL_BUTTON_LEFT);
-				TouchMouseUp(x, y, SDL_BUTTON_LEFT);
+				// a tap: press and release in place, with no mouse motion
+				// in between, so the upstream click machinery (down and
+				// up on the same component, pointer never leaving it)
+				// fires exactly as for a mouse click. A Pencil tap is
+				// delivered at the exact tip-down position; a finger tap
+				// at the release position (a fingertip has no exact point).
+				int tx = f.isPencil ? f.startX : x;
+				int ty = f.isPencil ? f.startY : y;
+				TouchMouseDown(tx, ty, SDL_BUTTON_LEFT);
+				TouchMouseUp(tx, ty, SDL_BUTTON_LEFT);
 			}
 			f.active = false;
 			touchState.fingerCount = 0;

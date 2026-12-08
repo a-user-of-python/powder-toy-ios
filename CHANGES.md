@@ -159,3 +159,8 @@ Approx. dates for all entries: December 2026.
   `actions/cache`, keyed on the hash of `ios/build-deps.sh`; the
   workflow logs the cache-hit result each run. The game itself is
   always compiled and packaged in full.
+- The link also needs SDL2main (it provides `main()` on iOS): `sdl2.pc`
+  does not list it, so `ios/build-deps.sh` now appends `-lSDL2main` to
+  the installed `sdl2.pc`, and `ios/gen-cross.sh` no longer sets
+  `cmake_prefix_path`, so Meson resolves SDL2 through pkg-config like
+  every other dependency here.

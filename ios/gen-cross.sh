@@ -55,7 +55,6 @@ pkgconfig = '$OUT/pkg-config-ios'
 [properties]
 tpt_ios = true
 needs_exe_wrapper = true
-cmake_prefix_path = '$PREFIX'
 
 [host_machine]
 system = 'darwin'

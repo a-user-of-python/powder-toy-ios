@@ -76,6 +76,15 @@ EOF
 	ranlib "$PREFIX/lib/libSDL2main.a"
 fi
 
+# [port] sdl2.pc does not list SDL2main, but on iOS the executable needs
+# it: SDL2main provides main(), which starts the app through
+# SDL_UIKitRunApp. Append it to the pkg-config Libs line so Meson links
+# it exactly like libSDL2. Idempotent: skipped if already present.
+if ! grep -q 'lSDL2main' "$PREFIX/lib/pkgconfig/sdl2.pc"; then
+	perl -pi -e 's/^Libs: (.*)$/Libs: $1 -lSDL2main/ if /^Libs:/' "$PREFIX/lib/pkgconfig/sdl2.pc"
+fi
+grep -q 'lSDL2main' "$PREFIX/lib/pkgconfig/sdl2.pc" || { echo 'sdl2.pc patch failed'; exit 1; }
+
 # ---------------------------------------------------------------- Lua 5.2
 fetch "https://www.lua.org/ftp/lua-5.2.4.tar.gz" lua
 # [port] loslib.c calls system(), which the iOS SDK marks unavailable.

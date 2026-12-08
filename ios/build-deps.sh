@@ -74,6 +74,12 @@ fi
 
 # ---------------------------------------------------------------- Lua 5.2
 fetch "https://www.lua.org/ftp/lua-5.2.4.tar.gz" lua
+# [port] loslib.c calls system(), which the iOS SDK marks unavailable.
+# Replace it with a constant failure result: os.execute() then reports
+# failure to scripts instead of running a shell command (there is no
+# shell on iOS). This patches the Lua dependency only, not TPT itself.
+perl -pi -e 's/int stat = system\(cmd\);/int stat = 1; \/* port: no system() on iOS *\//' lua/src/loslib.c
+grep -q 'system(cmd)' lua/src/loslib.c && { echo 'loslib patch failed'; exit 1; }
 if [ ! -f "$PREFIX/lib/liblua.a" ]; then
 	mkdir -p lua-obj
 	for f in lua/src/*.c; do

@@ -24,8 +24,9 @@ jobs:
 
       - name: Install Meson and Ninja
         run: |
-          python3 -m pip install --user meson ninja
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m venv .venv
+          .venv/bin/pip install meson ninja
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Build dependencies for iOS
         run: bash ios/build-deps.sh "$PWD/.ios-deps"

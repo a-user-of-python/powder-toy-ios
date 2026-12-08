@@ -125,3 +125,7 @@ Approx. dates for all entries: December 2026.
   in-game "export" feature beyond that.
 - A `.gitignore` was added for the port's local build directories
   (`.ios-deps/`, `.ios-cross/`, `build-ios/`, `.deps-work/`).
+- The Lua 5.2.4 dependency is patched at build time in `ios/build-deps.sh`:
+  `loslib.c`'s `system()` call (unavailable on iOS) is replaced with a
+  constant failure result, so Lua `os.execute()` reports failure instead
+  of running shell commands. Only the dependency is patched, not TPT.

@@ -18,6 +18,17 @@ SideStore-style tooling):
 2. Download the `The-Powder-Toy-iOS-unsigned-ipa` artifact and unzip it.
 3. Install `The-Powder-Toy-iOS.ipa` with your sideloading tool of choice.
 
+## Display
+
+The game fills the entire iPad screen in landscape: the game's fixed
+612×384 image is stretched to the full display (about a 1.11× vertical
+stretch on an 11″ iPad), so there are no black borders. Touch input is
+unaffected — it is converted in the game's own coordinate space, so taps
+land exactly where things are drawn. In portrait the image keeps its
+shape with bars above and below instead (stretching a landscape game
+into a portrait screen would distort it beyond recognition); the game
+remains fully usable.
+
 ## Touch controls
 
 The desktop interface expects a mouse and keyboard; the port maps touch
@@ -43,10 +54,16 @@ you lift your finger, unless you turned it on yourself.
 An Apple Pencil (including Pencil Pro) works throughout the app — menus,
 scrolling, dialogs — and is treated specially in the simulation view:
 
-- **Exact placement**: a Pencil stroke starts drawing on the first
-  motion, at the precise cell under the tip. The finger aids do not apply:
-  no drag threshold and no magnifier zoom window, so nothing comes
-  between the tip and the cell being placed.
+- **Taps are clicks, everywhere**: tapping an element in the palette
+  selects it; tapping any button (bottom bar, menus, dialogs) presses
+  it — a Pencil tap is a click just like a finger tap, delivered at the
+  exact tip position.
+- **Exact placement**: a Pencil stroke presses at the precise cell
+  under the tip and draws from there. The finger aids do not apply: no
+  magnifier zoom window, so nothing comes between the tip and the cell
+  being placed. (A stroke is recognised after ~3 screen pixels of
+  movement so that taps stay taps; the stroke still starts at the exact
+  point where the tip touched down.)
 - **Detection**: SDL2's iOS backend reports the Pencil as a regular
   direct touch — there is no separate "pencil" device type to query — but
   it forwards the Pencil's real pressure while a finger on iPad always

@@ -168,3 +168,36 @@ Approx. dates for all entries: December 2026.
   `MinimumOSVersion` 15.0: without a device family, iOS would run the
   app in the letterboxed iPhone compatibility mode on iPad instead of
   fullscreen at the native resolution.
+
+## Port v100.1.1 — fixes from the first device test
+
+Changed in `src/PowderToySDL.cpp` (all inside `#ifdef TPT_IOS`):
+
+- **Pencil taps now register as clicks everywhere.** The first build
+  gave a pressure-classified Pencil slot a drag threshold of zero, so
+  the first micro-motion of any Pencil tap began a "drag": a mouse-down
+  was forwarded at once and motion events streamed for the rest of the
+  tap. The upstream UI cancels clicks for moved presses — a
+  `ScrollPanel` in TouchUI mode treats a moved press as a pan and
+  clears its child buttons' pressed state, and a `Button` cancels its
+  pending click if the pointer leaves it while pressed — so no palette
+  entry, menu item or dialog button could be tapped with the Pencil.
+  A Pencil press now has a small drag threshold (3 logical px, vs a
+  finger's 6): below it no mouse events are forwarded, and the release
+  synthesises the same clean down/up click a finger tap produces,
+  delivered at the exact tip-down position. A stroke still presses at
+  the exact tip-down point (the drag begins there retroactively), the
+  finger magnifier is still never enabled for a Pencil, and the
+  optional pressure-brush behaviour is unchanged. This supersedes the
+  "begins drawing on the first motion event (no drag threshold)"
+  wording in the Apple Pencil entry above.
+- **The game fills the iPad screen in landscape.** The renderer logical
+  size is the game's fixed 612×384; SDL letterboxes that inside the
+  iPad's display aspect (e.g. 2360×1640), which left black borders
+  around the game. `blit()` now presents the texture stretched over
+  the full renderer output when the output is landscape (about a 1.11×
+  vertical stretch on an 11″ iPad), restoring the logical size before
+  returning so touch and text-input coordinate conversion still happen
+  in the game's own 612×384 space. Portrait keeps the letterbox
+  (a ~2.3× vertical stretch would be required to fill it); the game
+  remains fully usable in portrait.

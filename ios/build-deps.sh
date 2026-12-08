@@ -57,9 +57,13 @@ ls -la "$PREFIX/lib/" | grep -i sdl || true
 # SDL2's CMake install does not always provide libSDL2main.a on iOS; the UIKit
 # main entry point lives in SDL_uikit_main.m upstream. If it is missing,
 # build it ourselves into a libSDL2main.a so sdl2.pc's -lSDL2main resolves.
+# SDL_MAIN_HANDLED is essential: without it, SDL_main.h renames this stub's
+# main() to SDL_main as well (as it does the game's), and nothing provides
+# the real main() the linker requires.
 if [ ! -f "$PREFIX/lib/libSDL2main.a" ]; then
 	echo "== building libSDL2main.a replacement (SDL_uikit_main)"
 	cat > sdl_uikit_main.m <<'EOF'
+#define SDL_MAIN_HANDLED
 #include "SDL_main.h"
 int main(int argc, char *argv[])
 {

@@ -308,6 +308,11 @@ void GameController::SetBrushSize(ui::Point newSize)
 	gameModel->GetBrush().SetRadius(newSize);
 }
 
+ui::Point GameController::GetBrushSize()
+{
+	return gameModel->GetBrush().GetRadius();
+}
+
 void GameController::AdjustZoomSize(int delta, bool logarithmic)
 {
 	int newSize;

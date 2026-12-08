@@ -109,6 +109,7 @@ public:
 	void SetZoomPosition(ui::Point position);
 	void AdjustBrushSize(int direction, bool logarithmic = false, bool xAxis = false, bool yAxis = false);
 	void SetBrushSize(ui::Point newSize);
+	ui::Point GetBrushSize(); // [port] added for the iOS touch layer's Pencil pressure support, see CHANGES.md
 	void AdjustZoomSize(int direction, bool logarithmic = false);
 	void ToolClick(int toolSelection, ui::Point point);
 	void ToolDrag(int toolSelection, ui::Point point1, ui::Point point2);

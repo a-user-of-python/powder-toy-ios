@@ -4,6 +4,7 @@
 #include "Config.h"
 #include "gui/interface/Engine.h"
 #include "gui/game/GameController.h" // [port] for the touch layer's zoom window control
+#include "prefs/GlobalPrefs.h" // [port] for the touch layer's Pencil pressure setting
 #include "graphics/Graphics.h"
 #include "common/platform/Platform.h"
 #include "common/clipboard/Clipboard.h"
@@ -325,6 +326,16 @@ void SDLSetScreen()
 // the finger does not hide the exact cells being placed; it is switched
 // back off when the stroke ends, unless the user had it on already.
 //
+// Apple Pencil: SDL2's UIKit backend reports the Pencil as a DIRECT touch
+// device, exactly like a finger (SDL_GetTouchDeviceType cannot tell them
+// apart), but it forwards the raw UITouch.force as the event pressure —
+// and on iPad a finger always reports force 0 while a Pencil reports its
+// real force. A slot that reports pressure is therefore treated as a
+// Pencil: it draws immediately (no drag threshold) at the exact tip
+// position, the finger magnifier is never switched on for it, and, if the
+// Touch.PencilPressureBrush pref is enabled, its pressure drives the
+// brush size for the duration of the stroke.
+//
 // See CHANGES.md.
 namespace
 {
@@ -332,6 +343,8 @@ namespace
 	constexpr Uint32 touchLongPressMs = 450; // hold time for a long press (pick)
 	constexpr Uint32 touchTapMaxMs = 350;    // max duration of a two-finger tap
 	constexpr int touchWheelStepPx = 12;     // pinch/drag distance per wheel step
+	constexpr float touchPencilPressureMin = 0.05f; // UITouch.force above this means Apple Pencil (fingers report 0 on iPad)
+	constexpr float touchPencilForceMax = 4.1667f;  // UITouch.maximumPossibleForce for Apple Pencil
 
 	struct TouchFinger
 	{
@@ -342,6 +355,8 @@ namespace
 		int startX = 0, startY = 0; // logical coordinates
 		int x = 0, y = 0;           // logical coordinates
 		Uint32 downTime = 0;
+		bool isPencil = false; // latched once this slot reports pressure (see TouchNotePressure)
+		float pressure = 0;    // last raw UITouch.force reported for this slot
 	};
 
 	struct TouchState
@@ -356,6 +371,9 @@ namespace
 		int pinchRemainder = 0; // pinch distance not yet emitted as wheel steps
 		int dragRemainder = 0;  // two-finger drag not yet emitted as wheel steps
 		bool autoZoom = false;  // the touch layer switched the zoom window on
+		bool pencilBrushActive = false; // a Pencil stroke is pressure-sizing the brush
+		ui::Point pencilBaseBrush;      // the user's brush size, restored when the stroke ends
+		ui::Point pencilBrushCurrent;   // the size currently applied for the stroke
 	};
 	TouchState touchState;
 
@@ -411,6 +429,71 @@ namespace
 		}
 	}
 
+	// [port] Record a slot's pressure and latch the Pencil classification.
+	// If the stroke already switched the finger magnifier on before the
+	// first pressure report arrived, switch it back off: a Pencil draws
+	// exactly at its tip and must not be magnified.
+	void TouchNotePressure(TouchFinger &f, float pressure)
+	{
+		f.pressure = pressure;
+		if (!f.isPencil && pressure > touchPencilPressureMin)
+		{
+			f.isPencil = true;
+			TouchSetAutoZoom(false);
+		}
+	}
+
+	// [port] Optional pressure -> brush size for Pencil strokes, behind
+	// the Touch.PencilPressureBrush pref (default off, read at stroke
+	// start). Light touch draws at half the chosen brush size, full force
+	// at 1.5x; the user's own brush size is restored when the stroke ends.
+	void TouchApplyPressureBrush(TouchFinger &f)
+	{
+		if (!touchState.pencilBrushActive)
+		{
+			return;
+		}
+		float p = f.pressure / touchPencilForceMax;
+		if (p < 0.f)
+		{
+			p = 0.f;
+		}
+		if (p > 1.f)
+		{
+			p = 1.f;
+		}
+		float scale = 0.5f + p;
+		ui::Point base = touchState.pencilBaseBrush;
+		ui::Point target{ std::max(0, int(std::lround(float(base.X) * scale))),
+		                  std::max(0, int(std::lround(float(base.Y) * scale))) };
+		if (target.X != touchState.pencilBrushCurrent.X || target.Y != touchState.pencilBrushCurrent.Y)
+		{
+			touchState.pencilBrushCurrent = target;
+			GameController::Ref().SetBrushSize(target);
+		}
+	}
+
+	void TouchBeginPressureBrush(TouchFinger &f)
+	{
+		if (!f.isPencil || !GlobalPrefs::Ref().Get("Touch.PencilPressureBrush", false))
+		{
+			return;
+		}
+		touchState.pencilBaseBrush = GameController::Ref().GetBrushSize();
+		touchState.pencilBrushCurrent = touchState.pencilBaseBrush;
+		touchState.pencilBrushActive = true;
+		TouchApplyPressureBrush(f);
+	}
+
+	void TouchEndPressureBrush()
+	{
+		if (touchState.pencilBrushActive)
+		{
+			GameController::Ref().SetBrushSize(touchState.pencilBaseBrush);
+			touchState.pencilBrushActive = false;
+		}
+	}
+
 	// End the first finger's mouse stroke, if any, without a click.
 	void TouchEndStroke()
 	{
@@ -421,17 +504,20 @@ namespace
 			f.dragging = false;
 		}
 		TouchSetAutoZoom(false);
+		TouchEndPressureBrush();
 	}
 
 	void TouchBeginDrag(TouchFinger &f)
 	{
 		TouchMouseDown(f.startX, f.startY, SDL_BUTTON_LEFT);
 		f.dragging = true;
-		if (f.startX < XRES && f.startY < YRES)
+		if (f.startX < XRES && f.startY < YRES && !f.isPencil)
 		{
-			// drawing in the simulation: bring up the magnifier
+			// drawing in the simulation: bring up the magnifier (fingers
+			// only; a Pencil tip is exact and gets no magnifier)
 			TouchSetAutoZoom(true);
 		}
+		TouchBeginPressureBrush(f);
 		if (f.x != f.startX || f.y != f.startY)
 		{
 			TouchMouseMove(f.x, f.y);
@@ -467,6 +553,7 @@ namespace
 			f.startX = f.x = x;
 			f.startY = f.y = y;
 			f.downTime = SDL_GetTicks();
+			TouchNotePressure(f, tf.pressure);
 			touchState.fingerCount = 1;
 		}
 		else if (touchState.fingerCount == 1 && !touchState.gesture)
@@ -482,6 +569,7 @@ namespace
 			f1.startX = f1.x = x;
 			f1.startY = f1.y = y;
 			f1.downTime = SDL_GetTicks();
+			TouchNotePressure(f1, tf.pressure);
 			touchState.fingerCount = 2;
 			touchState.gesture = true;
 			touchState.gestureMoved = false;
@@ -513,6 +601,7 @@ namespace
 		}
 		finger->x = x;
 		finger->y = y;
+		TouchNotePressure(*finger, tf.pressure);
 		if (touchState.gesture)
 		{
 			auto &f0 = touchState.fingers[0];
@@ -556,8 +645,12 @@ namespace
 		}
 		if (!finger->dragging)
 		{
+			// a Pencil starts drawing on the first motion event, at the
+			// exact tip position; a finger must move a few pixels first so
+			// that taps stay taps
+			int threshold = finger->isPencil ? 0 : touchDragThreshold;
 			int dx = finger->x - finger->startX, dy = finger->y - finger->startY;
-			if (dx * dx + dy * dy >= touchDragThreshold * touchDragThreshold)
+			if (dx * dx + dy * dy >= threshold * threshold)
 			{
 				TouchBeginDrag(*finger);
 			}
@@ -565,6 +658,7 @@ namespace
 		else
 		{
 			TouchMouseMove(x, y);
+			TouchApplyPressureBrush(*finger);
 		}
 	}
 
@@ -623,6 +717,7 @@ namespace
 				TouchMouseUp(x, y, SDL_BUTTON_LEFT);
 				f.dragging = false;
 				TouchSetAutoZoom(false);
+				TouchEndPressureBrush();
 			}
 			else if (!f.consumed)
 			{

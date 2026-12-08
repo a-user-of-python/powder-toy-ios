@@ -134,3 +134,28 @@ Approx. dates for all entries: December 2026.
   iOS. The game then uses upstream's own in-process clipboard backend
   (`Local.cpp`), so copy/paste of simulation data works inside the app;
   only cross-app/cross-window clipboard transfer is unavailable.
+- Apple Pencil support in the touch layer (`src/PowderToySDL.cpp`):
+  SDL2's UIKit backend cannot distinguish Pencil from finger by device
+  type (both are `SDL_TOUCH_DEVICE_DIRECT`), but it forwards the raw
+  `UITouch.force` as the touch event pressure, and on iPad a finger
+  always reports force 0 while a Pencil reports its real force. A slot
+  that reports pressure is therefore treated as a Pencil: it begins
+  drawing on the first motion event (no drag threshold), at the exact
+  tip position, and the finger magnifier (auto zoom window) is never
+  enabled for it — and is switched back off if a stroke is classified
+  as Pencil after it began. Optionally, the pref
+  `Touch.PencilPressureBrush` (default off) maps Pencil pressure to
+  brush size during a stroke (0.5x–1.5x of the chosen size, restored
+  afterwards); this uses a new `GameController::GetBrushSize()` getter
+  (`src/gui/game/GameController.h/.cpp`, a pure addition mirroring the
+  existing `SetBrushSize`). Pencil hover is not available through
+  SDL2 touch events and is not supported.
+- Build fixes found by CI: the iOS link now adds `-lz` (libpng's zlib
+  symbols did not propagate through the pkg-config files), and the
+  SDL2main stub built by `ios/build-deps.sh` defines
+  `SDL_MAIN_HANDLED` so `SDL_main.h` does not rename the stub's own
+  `main()` to `SDL_main` (which left the executable with no `main`).
+- CI: the dependency prefix (`.ios-deps`) is cached with
+  `actions/cache`, keyed on the hash of `ios/build-deps.sh`; the
+  workflow logs the cache-hit result each run. The game itself is
+  always compiled and packaged in full.

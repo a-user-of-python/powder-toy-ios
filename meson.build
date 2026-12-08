@@ -250,6 +250,9 @@ if is_ios
 	]
 		project_link_args += [ '-Wl,-framework,' + ios_framework ]
 	endforeach
+	# [port] libpng's zlib symbols do not propagate through the pkg-config
+	# files in this cross setup; link the SDK's libz explicitly.
+	project_link_args += [ '-lz' ]
 	add_project_arguments('-DTPT_IOS=1', language: 'cpp')
 endif
 

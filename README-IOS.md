@@ -38,6 +38,30 @@ While you draw, the game's zoom window (magnifier) appears and follows
 your finger so you can see the cells you are placing; it hides again when
 you lift your finger, unless you turned it on yourself.
 
+## Apple Pencil
+
+An Apple Pencil (including Pencil Pro) works throughout the app — menus,
+scrolling, dialogs — and is treated specially in the simulation view:
+
+- **Exact placement**: a Pencil stroke starts drawing on the first
+  motion, at the precise cell under the tip. The finger aids do not apply:
+  no drag threshold and no magnifier zoom window, so nothing comes
+  between the tip and the cell being placed.
+- **Detection**: SDL2's iOS backend reports the Pencil as a regular
+  direct touch — there is no separate "pencil" device type to query — but
+  it forwards the Pencil's real pressure while a finger on iPad always
+  reports zero pressure. The port uses that: a touch that reports
+  pressure is handled as a Pencil. A completely feather-light Pencil
+  stroke that never registers force is handled as a finger until it does.
+- **Pressure brush size (optional, off by default)**: set
+  `"Touch.PencilPressureBrush": true` in the app's `powder.pref` file
+  (in the Documents folder) and Pencil pressure scales the brush while
+  you draw — light touch ≈ half your chosen brush size, full force ≈
+  1.5×. Your chosen brush size is restored when the stroke ends.
+- Long-press pick and two-finger gestures work with the Pencil as with a
+  finger. Pencil *hover* (drawing without touching the screen) is not
+  exposed by SDL2's touch events and is not supported.
+
 Text fields (save names, search, the console, …) raise the iOS keyboard
 as usual. Most everyday actions have on-screen buttons in the bottom bar
 (open/save, pause, options, search); some advanced keyboard shortcuts

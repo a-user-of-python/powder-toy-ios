@@ -31,12 +31,22 @@ export PKG_CONFIG_SYSTEM_LIBRARY_PATH="$SDKROOT/usr/lib"
 export PKG_CONFIG_SYSTEM_INCLUDE_PATH="$SDKROOT/usr/include"
 exec pkg-config "\$@"
 EOF
-chmod +x "$OUT/clang-ios" "$OUT/clang++-ios" "$OUT/pkg-config-ios"
+cat > "$OUT/clang-objc-ios" <<EOF
+#!/bin/sh
+exec clang -x objective-c -arch arm64 -miphoneos-version-min=$MINVER -isysroot "$SDKROOT" "\$@"
+EOF
+cat > "$OUT/clang-objcpp-ios" <<EOF
+#!/bin/sh
+exec clang++ -x objective-c++ -arch arm64 -miphoneos-version-min=$MINVER -isysroot "$SDKROOT" "\$@"
+EOF
+chmod +x "$OUT/clang-ios" "$OUT/clang++-ios" "$OUT/pkg-config-ios" "$OUT/clang-objc-ios" "$OUT/clang-objcpp-ios"
 
 cat > "$OUT/ios-arm64.ini" <<EOF
 [binaries]
 c = '$OUT/clang-ios'
 cpp = '$OUT/clang++-ios'
+objc = '$OUT/clang-objc-ios'
+objcpp = '$OUT/clang-objcpp-ios'
 ar = '$(xcrun --sdk iphoneos -f ar)'
 ranlib = '$(xcrun --sdk iphoneos -f ranlib)'
 strip = '$(xcrun --sdk iphoneos -f strip)'

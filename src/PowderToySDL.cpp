@@ -372,8 +372,8 @@ namespace
 		int dragRemainder = 0;  // two-finger drag not yet emitted as wheel steps
 		bool autoZoom = false;  // the touch layer switched the zoom window on
 		bool pencilBrushActive = false; // a Pencil stroke is pressure-sizing the brush
-		ui::Point pencilBaseBrush;      // the user's brush size, restored when the stroke ends
-		ui::Point pencilBrushCurrent;   // the size currently applied for the stroke
+		ui::Point pencilBaseBrush{ 0, 0 };    // the user's brush size, restored when the stroke ends
+		ui::Point pencilBrushCurrent{ 0, 0 }; // the size currently applied for the stroke
 	};
 	TouchState touchState;
 

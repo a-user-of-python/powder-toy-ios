@@ -105,7 +105,13 @@ seamlessly: each contributes its living interior (604×376 cells — the
 engine keeps a chunk's outer 4-cell frame permanently empty, and that
 frame is not part of the world), so the world reads as one continuous
 surface with no borders or bars between chunks (port v100.2.1; the
-first infinite-canvas build showed black bars at the seams). There are honest
+first infinite-canvas build showed black bars at the seams). Port
+v100.2.3 removed the last one-cell bar at the seams: particles
+pressing out of a chunk used to be clamped onto the seam's edge
+cell even when another particle already held it, corrupting that
+column — the clamp now treats an occupied edge cell as a wall, and
+a headless test suite proves the composed picture pixel-exact and
+the seam columns intact under a settling pile. There are honest
 limits, surfaced rather than hidden: at most 16 chunks are awake at
 once (the ones around you), a sleeping chunk is frozen exactly as you
 left it, effects that cross a border resolve up to one tick later than

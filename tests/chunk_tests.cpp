@@ -14,11 +14,15 @@
 #include "simulation/Simulation.h"
 #include "simulation/SimulationData.h"
 #include "simulation/ElementClasses.h"
+#include "graphics/Renderer.h"
+#include "graphics/RendererFrame.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <tuple>
 #include <vector>
 
@@ -339,6 +343,269 @@ static void TestSeamContent()
 	CHECK(CountType(west, PT_METL) + CountType(east, PT_METL) == 2, "both seam particles still live in the two chunks");
 }
 
+// [port v100.2.3] Count particles that are in a chunk's particle list
+// but NOT registered in the particle/photon map at their own cell
+// ("orphans"), plus map entries that do not point back at the particle
+// standing there. Between ticks the two must agree exactly; the seam
+// clamp bug below broke precisely this invariant at chunk edges.
+static int MapConsistencyViolations(Simulation *sim)
+{
+	auto &sd = SimulationData::CRef();
+	int bad = 0;
+	for (int i = 0; i < sim->parts.active; i++)
+	{
+		auto &p = sim->parts.data[i];
+		if (!p.type)
+			continue;
+		int cx = int(p.x + 0.5f), cy = int(p.y + 0.5f);
+		if (cx < 0 || cx >= XRES || cy < 0 || cy >= YRES)
+		{
+			bad++;
+			continue;
+		}
+		bool energy = (sd.elements[p.type].Properties & TYPE_ENERGY) != 0;
+		unsigned entry = energy ? sim->photons[cy][cx] : sim->pmap[cy][cx];
+		if (entry != PMAP(i, p.type))
+			bad++;
+	}
+	return bad;
+}
+
+// [port v100.2.3] Regression for the residual one-cell black bar at
+// seams. A metal floor slab spans the vertical seam and a sand pour
+// lands across it. While the pile settles, particles in the west
+// chunk's last interior column keep trying to move east into the
+// frame; the seam clamp in Simulation::move() used to register them
+// over the floor's last-column particle (and vice versa), orphaning
+// it — the floor developed a hole at the seam, sand tunnelled
+// through it, and the seam column of the pile was corrupted, which
+// is what rendered as the black bar. The clamp now refuses the move
+// when the last interior cell is occupied. Invariants after 200
+// ticks: the floor is intact in the map at every slab cell, no sand
+// exists below the floor inside the slab's span, no particle in any
+// chunk is orphaned from the map, and the seam really was exercised.
+static void TestSeamClampIntegrity()
+{
+	ChunkWorld world;
+	world.Reset();
+	const int floorY = 300;
+	const int slabHalf = 150;
+	for (int wx = ChunkWorld::ChunkW - slabHalf; wx < ChunkWorld::ChunkW + slabHalf; wx++)
+	{
+		auto local = ChunkWorld::LocalOf(wx, floorY);
+		auto [cx, cy] = ChunkWorld::ChunkOf(wx, floorY);
+		CHECK(world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_METL) >= 0, "create floor metal spanning the seam");
+	}
+	for (int wy = 20; wy < 40; wy++)
+		for (int wx = ChunkWorld::ChunkW - 60; wx < ChunkWorld::ChunkW + 60; wx++)
+		{
+			auto local = ChunkWorld::LocalOf(wx, wy);
+			auto [cx, cy] = ChunkWorld::ChunkOf(wx, wy);
+			CHECK(world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_SAND) >= 0, "create poured sand spanning the seam");
+		}
+	world.SetActiveBox({ 0, 0 });
+	for (int t = 0; t < 200; t++)
+		world.TickAll();
+	for (int wx = ChunkWorld::ChunkW - slabHalf; wx < ChunkWorld::ChunkW + slabHalf; wx++)
+	{
+		auto local = ChunkWorld::LocalOf(wx, floorY);
+		auto [cx, cy] = ChunkWorld::ChunkOf(wx, floorY);
+		auto *sim = world.ResidentSim(cx, cy);
+		CHECK(sim && TYP(sim->pmap[local.Y][local.X]) == PT_METL, "floor metal still registered in the map at every slab cell");
+	}
+	int sandBelow = 0, orphans = 0;
+	for (auto &[cx, cy] : world.AllChunkKeys())
+	{
+		auto *sim = world.ResidentSim(cx, cy);
+		if (!sim)
+			continue;
+		orphans += MapConsistencyViolations(sim);
+		if (cy != 0)
+			continue;
+		for (int ly = CELL; ly < YRES - CELL; ly++)
+			for (int lx = CELL; lx < XRES - CELL; lx++)
+			{
+				if (TYP(sim->pmap[ly][lx]) != PT_SAND)
+					continue;
+				auto w = ChunkWorld::WorldOf(cx, cy, lx, ly);
+				if (w.Y > floorY && w.X >= ChunkWorld::ChunkW - slabHalf && w.X < ChunkWorld::ChunkW + slabHalf)
+					sandBelow++;
+			}
+	}
+	CHECK(sandBelow == 0, "no sand tunnelled through the floor at the seam");
+	CHECK(orphans == 0, "no particle orphaned from the map by a seam clamp");
+	CHECK(world.GetDiagnostics().handovers >= 1, "the pour really crossed the seam (handovers happened)");
+}
+
+// [port v100.2.3] Seam flow in all four directions: a particle driven
+// out of one chunk's edge must arrive in the correct neighbour, in
+// that neighbour's first interior band on the entry side, conserved,
+// and must never wrap to the source chunk's opposite edge (a wrap
+// would leave it in the source chunk, which the checks reject).
+static void TestSeamFlowDirections()
+{
+	struct Case { int elem; Vec2<int> startLocal; float vx, vy; int dstCx, dstCy; };
+	const Case cases[] = {
+		{ PT_DUST, { XRES - CELL - 6, 100 },  6.0f, 0.0f, 1, 0 },  // east
+		{ PT_DUST, { CELL + 5, 100 },        -6.0f, 0.0f, -1, 0 }, // west
+		{ PT_DUST, { 100, YRES - CELL - 6 },  0.0f, 6.0f, 0, 1 },  // south
+		{ PT_PHOT, { 100, CELL + 5 },         0.0f, -8.0f, 0, -1 }, // north (a photon: straight line, no gravity)
+	};
+	for (auto &c : cases)
+	{
+		ChunkWorld world;
+		world.Reset();
+		auto *src = world.FocusSim({ 0, 0 });
+		world.WriteSim(c.dstCx, c.dstCy);
+		int id = src->create_part(-1, c.startLocal.X, c.startLocal.Y, c.elem);
+		CHECK(id >= 0, "create seam-flow particle");
+		src->parts.data[id].vx = c.vx;
+		src->parts.data[id].vy = c.vy;
+		world.SetActiveBox({ 0, 0 });
+		auto *dst = world.ResidentSim(c.dstCx, c.dstCy);
+		for (int t = 0; t < 40 && dst && CountType(dst, c.elem) == 0; t++)
+			world.TickAll();
+		CHECK(dst && CountType(dst, c.elem) == 1, "particle crossed into the correct neighbour chunk");
+		CHECK(CountType(src, c.elem) == 0, "particle did not stay in or wrap back into the source chunk");
+		CHECK(TotalParticles(world) == 1, "seam flow conserves the particle");
+		if (dst && CountType(dst, c.elem) == 1)
+		{
+			for (int i = 0; i < dst->parts.active; i++)
+			{
+				auto &p = dst->parts.data[i];
+				if (p.type != c.elem)
+					continue;
+				int lx = int(p.x + 0.5f), ly = int(p.y + 0.5f);
+				if (c.dstCx == 1)
+					CHECK(lx >= CELL && lx < CELL + 24, "east entry lands in the first interior band");
+				if (c.dstCx == -1)
+					CHECK(lx > XRES - CELL - 24 && lx < XRES - CELL, "west entry lands in the first interior band");
+				if (c.dstCy == 1)
+					CHECK(ly >= CELL && ly < CELL + 24, "south entry lands in the first interior band");
+				if (c.dstCy == -1)
+					CHECK(ly > YRES - CELL - 24 && ly < YRES - CELL, "north entry lands in the first interior band");
+			}
+		}
+	}
+}
+
+// One chunk rendered on its own, exactly as the compositor renders it.
+static RendererFrame RenderStandalone(Renderer &ren, Simulation *sim)
+{
+	ren.sim = sim;
+	ren.Clear();
+	ren.RenderBackground();
+	{
+		auto &sd = SimulationData::Ref();
+		std::unique_lock lk(sd.elementGraphicsMx);
+		ren.RenderSimulation();
+	}
+	ren.sim = nullptr;
+	return ren.GetVideo();
+}
+
+// [port v100.2.3] Compositing through the production path
+// (Renderer::RenderChunkedWorld — the function GameView calls): a
+// 2x2 block of chunks filled completely with metal must composite
+// with every window pixel equal to the owning chunk's own rendered
+// pixel at the mapped local cell, at several camera positions; at
+// the aligned camera the seam columns and rows in particular carry
+// content (no black pixel anywhere in the window), and sampling the
+// composite through the game view's non-integer zoom sampler (the
+// floor-table mapping GameView::OnDraw uses) shows no fully-black
+// column or row either.
+static void TestCompositeSeam()
+{
+	Renderer::PopulateTables();
+	ChunkWorld world;
+	world.Reset();
+	for (int cy = 0; cy <= 1; cy++)
+		for (int cx = 0; cx <= 1; cx++)
+		{
+			auto *sim = world.WriteSim(cx, cy);
+			for (int ly = CELL; ly < YRES - CELL; ly++)
+				for (int lx = CELL; lx < XRES - CELL; lx++)
+					sim->create_part(-1, lx, ly, PT_METL);
+		}
+	Renderer ren;
+	const Vec2<int> cams[] = { { 0, 0 }, { 100, 40 }, { 603, 375 }, { -50, -30 } };
+	for (auto cam : cams)
+	{
+		world.SetActiveBox(cam);
+		RendererFrame composite;
+		ren.RenderChunkedWorld(world, cam, composite);
+		std::map<std::pair<int, int>, RendererFrame> frames;
+		int mismatches = 0;
+		for (int wy = cam.Y; wy < cam.Y + YRES; wy++)
+		{
+			for (int wx = cam.X; wx < cam.X + XRES; wx++)
+			{
+				auto [cx, cy] = ChunkWorld::ChunkOf(wx, wy);
+				auto *sim = world.ResidentSim(cx, cy);
+				if (!sim)
+					continue;
+				auto key = std::make_pair(cx, cy);
+				auto it = frames.find(key);
+				if (it == frames.end())
+					it = frames.emplace(key, RenderStandalone(ren, sim)).first;
+				auto local = ChunkWorld::LocalOf(wx, wy);
+				if (composite[{ wx - cam.X, wy - cam.Y }] != it->second[{ local.X, local.Y }])
+					mismatches++;
+			}
+		}
+		CHECK(mismatches == 0, "composite equals the owning chunks' own renders at every window cell");
+		if (cam.X == 0 && cam.Y == 0)
+		{
+			int black = 0, seamBlack = 0;
+			for (int y = 0; y < YRES; y++)
+				for (int x = 0; x < XRES; x++)
+				{
+					if (composite[{ x, y }] != 0)
+						continue;
+					black++;
+					if (x == ChunkWorld::ChunkW - 1 || x == ChunkWorld::ChunkW || y == ChunkWorld::ChunkH - 1 || y == ChunkWorld::ChunkH)
+						seamBlack++;
+				}
+			CHECK(black == 0, "fully filled world composites with no black pixel in the window");
+			CHECK(seamBlack == 0, "no black pixel in the seam columns or rows");
+		}
+	}
+	// Non-integer zoom sampling over the aligned composite, with the
+	// same floor-table mapping GameView::OnDraw applies.
+	{
+		world.SetActiveBox({ 0, 0 });
+		RendererFrame composite;
+		ren.RenderChunkedWorld(world, { 0, 0 }, composite);
+		const float zoom = 1.5f;
+		const Vec2<float> pan = { 10.25f, 5.5f };
+		int srcXTab[XRES];
+		for (int x = 0; x < XRES; x++)
+			srcXTab[x] = std::clamp(int(std::floor(pan.X + x / zoom)), 0, XRES - 1);
+		auto srcY = [&](int y) { return std::clamp(int(std::floor(pan.Y + y / zoom)), 0, YRES - 1); };
+		int blackCols = 0, blackRows = 0;
+		for (int x = 0; x < XRES; x++)
+		{
+			bool allBlack = true;
+			for (int y = 0; y < YRES && allBlack; y++)
+				if (composite[{ srcXTab[x], srcY(y) }] != 0)
+					allBlack = false;
+			if (allBlack)
+				blackCols++;
+		}
+		for (int y = 0; y < YRES; y++)
+		{
+			bool allBlack = true;
+			for (int x = 0; x < XRES && allBlack; x++)
+				if (composite[{ srcXTab[x], srcY(y) }] != 0)
+					allBlack = false;
+			if (allBlack)
+				blackRows++;
+		}
+		CHECK(blackCols == 0, "zoomed sampling shows no fully-black column");
+		CHECK(blackRows == 0, "zoomed sampling shows no fully-black row");
+	}
+}
+
 int main()
 {
 	auto simulationData = std::make_unique<SimulationData>();
@@ -351,6 +618,9 @@ int main()
 	TestOriginRegression();
 	TestInteriorTiling();
 	TestSeamContent();
+	TestSeamClampIntegrity();
+	TestSeamFlowDirections();
+	TestCompositeSeam();
 
 	std::printf("chunk_tests: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

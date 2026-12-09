@@ -439,3 +439,26 @@ Recorded for port v100.2.1 (fourth device test):
    `GameController::PointTranslate`), UI points are never converted,
    and the renderer state is back to the v100.1.3 base transform at
    all times.
+
+Recorded for port v100.2.3 (sixth device test):
+
+9. **The seam clamp must refuse an occupied edge cell.** The §5.1
+   mechanism clamps a particle whose move ends in the frame to the
+   last interior cell and registers it there. As shipped through
+   v100.2.2 it registered the mover unconditionally, overwriting
+   the particle-map entry of any particle already holding that
+   cell and orphaning it (present in the particle list, absent
+   from the map). Where content rests against a seam the seam
+   column corrupted — a hole in a floor slab spanning the seam,
+   sand tunnelling through it, a groove in a settling pile — which
+   rendered as a one-cell black bar at the seam even after item 7
+   removed the tiling band. The clamp now treats an occupied last
+   interior cell as a wall (the particle stays in its origin cell,
+   no escape is recorded); the free-cell path is unchanged. The
+   compositing loop was also extracted, unchanged, from
+   `GameView::RenderSimulation` into
+   `Renderer::RenderChunkedWorld` so the test suite composites
+   through the production path: it proves the composed frame
+   pixel-identical to the chunks' own renders, the seam columns
+   black-free under a full fill and under the view zoom sampler,
+   the floor/pour invariants above, and four-direction seam flow.

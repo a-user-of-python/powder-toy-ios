@@ -1562,11 +1562,40 @@ bool Simulation::move(int i, int x, int y, float nxf, float nyf)
 				// neighbouring chunk right after this tick.
 				int dx = (nx >= XRES - CELL) ? 1 : (nx < CELL ? -1 : 0);
 				int dy = (ny >= YRES - CELL) ? 1 : (ny < CELL ? -1 : 0);
-				parts[i].x = std::clamp(parts[i].x, CELL - 0.49f, XRES - CELL - 0.51f);
-				parts[i].y = std::clamp(parts[i].y, CELL - 0.49f, YRES - CELL - 0.51f);
-				nx = int(parts[i].x + 0.5f);
-				ny = int(parts[i].y + 0.5f);
-				if (elements[t].Properties & TYPE_ENERGY)
+				float clampedX = std::clamp(parts[i].x, CELL - 0.49f, XRES - CELL - 0.51f);
+				float clampedY = std::clamp(parts[i].y, CELL - 0.49f, YRES - CELL - 0.51f);
+				nx = int(clampedX + 0.5f);
+				ny = int(clampedY + 0.5f);
+				// [port v100.2.3] If the last interior cell is already
+				// occupied by another particle, the move is blocked,
+				// exactly as if the seam were a wall: stay in the cell
+				// this move started from (its map entry was cleared
+				// above, so restore it) and record no escape. Before
+				// this check the clamp wrote the mover's map entry
+				// over the occupant's, orphaning the occupant (still
+				// in the particle list, but no longer registered in
+				// the map, so physics and later map writes corrupted
+				// the seam column from then on). Content pressed
+				// against a seam — a pile settling across it, a floor
+				// slab spanning it — lost or displaced particles in
+				// the seam's last interior column, which is the
+				// one-cell black bar the device kept showing at seams
+				// after v100.2.1 removed the 8-cell tiling band.
+				bool energy = (elements[t].Properties & TYPE_ENERGY) != 0;
+				unsigned occupant = energy ? photons[ny][nx] : pmap[ny][nx];
+				if (occupant && ID(occupant) != i)
+				{
+					parts[i].x = float(x);
+					parts[i].y = float(y);
+					if (energy)
+						photons[y][x] = PMAP(i, t);
+					else if (t)
+						pmap[y][x] = PMAP(i, t);
+					return true;
+				}
+				parts[i].x = clampedX;
+				parts[i].y = clampedY;
+				if (energy)
 					photons[ny][nx] = PMAP(i, t);
 				else if (t)
 					pmap[ny][nx] = PMAP(i, t);

@@ -2181,53 +2181,19 @@ void GameView::RenderSimulation(const RenderableSimulation &sim, bool handleEven
 	// classic direct render would be shifted a frame width out of
 	// place. The window's chunks are always resident (SetActiveBox),
 	// so compositing always sees the whole window.
+	//
+	// [port v100.2.3] The compositing loop itself lives in
+	// Renderer::RenderChunkedWorld, unchanged, so the headless chunk
+	// tests composite through this exact code path.
 	auto *model = c->GetGameModel();
 	auto cam = model->GetWorldOrigin();
 	auto &world = model->GetWorld();
-	auto c0 = ChunkWorld::ChunkOf(cam.X, cam.Y);
-	auto c1 = ChunkWorld::ChunkOf(cam.X + XRES - 1, cam.Y + YRES - 1);
-	std::fill(worldComposite.Base.begin(), worldComposite.Base.end(), 0);
 	if (handleEvents)
 	{
 		ren->sim = &sim;
 		c->BeforeSimDraw();
 	}
-	for (int cy = c0.second; cy <= c1.second; cy++)
-	{
-		for (int cx = c0.first; cx <= c1.first; cx++)
-		{
-			auto *chunkSim = world.ResidentSim(cx, cy);
-			if (!chunkSim)
-			{
-				continue;
-			}
-			ren->sim = chunkSim;
-			ren->Clear();
-			ren->RenderBackground();
-			{
-				// we may write graphicscache here
-				auto &sd = SimulationData::Ref();
-				std::unique_lock lk(sd.elementGraphicsMx);
-				ren->RenderSimulation();
-			}
-			// Intersect the chunk's interior rect with the window. The
-			// source offset inside the chunk's own render is the same
-			// intersection shifted by the frame width: the interior
-			// starts at sim-local (CELL, CELL).
-			auto interiorPos = ChunkWorld::ChunkOrigin(cx, cy) - cam;
-			auto dstRect = RectSized(interiorPos, Vec2<int>{ ChunkWorld::ChunkW, ChunkWorld::ChunkH }) & RectSized(Vec2<int>{ 0, 0 }, Vec2<int>{ XRES, YRES });
-			if (dstRect.size.X > 0 && dstRect.size.Y > 0)
-			{
-				auto srcPos = dstRect.pos - interiorPos + Vec2<int>{ CELL, CELL };
-				for (int y = 0; y < dstRect.size.Y; y++)
-				{
-					auto srcIt = ren->GetVideo().RowIterator({ srcPos.X, srcPos.Y + y });
-					auto dstIt = worldComposite.RowIterator({ dstRect.pos.X, dstRect.pos.Y + y });
-					std::copy_n(srcIt, dstRect.size.X, dstIt);
-				}
-			}
-		}
-	}
+	ren->RenderChunkedWorld(world, cam, worldComposite);
 	ren->BlitFrom(worldComposite, RectSized(Vec2<int>{ 0, 0 }, Vec2<int>{ XRES, YRES }), Vec2<int>{ 0, 0 });
 	ren->sim = nullptr;
 }

@@ -6,6 +6,7 @@
 #include "common/tpt-rand.h"
 #include "gui/game/RenderPreset.h"
 #include "simulation/Simulation.h"
+#include "simulation/ChunkWorld.h"
 #include "simulation/ElementGraphics.h"
 #include "simulation/ElementClasses.h"
 #include "simulation/Air.h"
@@ -37,6 +38,59 @@ void Renderer::BlitFrom(const RendererFrame &src, Rect<int> srcRect, Vec2<int> d
 		auto dstIt = video.RowIterator({ clipped.pos.X, clipped.pos.Y + y });
 		std::copy_n(srcIt, clipped.size.X, dstIt);
 	}
+}
+
+void Renderer::RenderChunkedWorld(ChunkWorld &world, Vec2<int> cam, RendererFrame &out)
+{
+	// [port] Chunked world compositing (v100.2.0, docs/INFINITE-DESIGN.md
+	// section 8), extracted from GameView::RenderSimulation in v100.2.3
+	// so the chunk tests run this exact code. Only each chunk's
+	// interior rect is copied, at the interior pitch, so adjacent
+	// chunks butt directly against each other (v100.2.1: copying the
+	// full frame at the full pitch showed the two chunks' dead frames
+	// side by side — 8 permanently black cells at every seam). The
+	// window's chunks are always resident (ChunkWorld::SetActiveBox),
+	// so compositing always sees the whole window.
+	auto c0 = ChunkWorld::ChunkOf(cam.X, cam.Y);
+	auto c1 = ChunkWorld::ChunkOf(cam.X + XRES - 1, cam.Y + YRES - 1);
+	std::fill(out.Base.begin(), out.Base.end(), 0);
+	for (int cy = c0.second; cy <= c1.second; cy++)
+	{
+		for (int cx = c0.first; cx <= c1.first; cx++)
+		{
+			auto *chunkSim = world.ResidentSim(cx, cy);
+			if (!chunkSim)
+			{
+				continue;
+			}
+			sim = chunkSim;
+			Clear();
+			RenderBackground();
+			{
+				// we may write graphicscache here
+				auto &sd = SimulationData::Ref();
+				std::unique_lock lk(sd.elementGraphicsMx);
+				RenderSimulation();
+			}
+			// Intersect the chunk's interior rect with the window. The
+			// source offset inside the chunk's own render is the same
+			// intersection shifted by the frame width: the interior
+			// starts at sim-local (CELL, CELL).
+			auto interiorPos = ChunkWorld::ChunkOrigin(cx, cy) - cam;
+			auto dstRect = RectSized(interiorPos, Vec2<int>{ ChunkWorld::ChunkW, ChunkWorld::ChunkH }) & RectSized(Vec2<int>{ 0, 0 }, Vec2<int>{ XRES, YRES });
+			if (dstRect.size.X > 0 && dstRect.size.Y > 0)
+			{
+				auto srcPos = dstRect.pos - interiorPos + Vec2<int>{ CELL, CELL };
+				for (int y = 0; y < dstRect.size.Y; y++)
+				{
+					auto srcIt = video.RowIterator({ srcPos.X, srcPos.Y + y });
+					auto dstIt = out.RowIterator({ dstRect.pos.X, dstRect.pos.Y + y });
+					std::copy_n(srcIt, dstRect.size.X, dstIt);
+				}
+			}
+		}
+	}
+	sim = nullptr;
 }
 
 void Renderer::RenderSimulation()

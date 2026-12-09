@@ -15,6 +15,7 @@ struct RenderPreset;
 class Renderer;
 struct RenderableSimulation;
 struct Particle;
+class ChunkWorld;
 
 struct GraphicsFuncContext
 {
@@ -67,6 +68,16 @@ public:
 	void ApplySettings(const RendererSettings &newSettings);
 	void RenderSimulation();
 	void RenderBackground();
+	// [port v100.2.3] The chunked-world compositing that used to live
+	// inline in GameView::RenderSimulation, extracted unchanged so the
+	// headless chunk tests composite through the exact production code
+	// path: render every chunk of the world that intersects the window
+	// at cam into this renderer one at a time and copy each chunk's
+	// interior rect (sim-local [CELL, XRES-CELL) x [CELL, YRES-CELL))
+	// into out at the interior pitch (ChunkWorld::ChunkW x ChunkH), so
+	// adjacent chunks butt directly against each other. See
+	// ChunkWorld.h for the tiling contract.
+	void RenderChunkedWorld(ChunkWorld &world, Vec2<int> cam, RendererFrame &out);
 	// [port] Copy a rectangle of pixels from another frame into this
 	// renderer's frame (chunked world compositing, v100.2.0).
 	void BlitFrom(const RendererFrame &src, Rect<int> srcRect, Vec2<int> dstPos);

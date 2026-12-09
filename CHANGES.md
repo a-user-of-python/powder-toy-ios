@@ -545,3 +545,62 @@ and the chunked world are untouched in kind.
   drawing finger) no longer engages, because fingers no longer
   draw; the zoom window remains available from the game's own
   controls.
+
+## Port v100.2.3 — the one-cell black bar at chunk seams (sixth device test)
+
+The device verdict on v100.2.2: cross-chunk continuity works (sand
+flows into the next chunk and keeps falling; nothing loops), but a
+black bar about one cell wide still showed at chunk seams wherever
+content pressed against them. The compositing was not the cause —
+extracting it and testing it directly (below) shows the composed
+picture is pixel-exact. The cause was in the seam clamp of the
+`[port]` branch in `Simulation::move()`
+(`src/simulation/Simulation.cpp`):
+
+- When a particle's move ends in the chunk's frame, the branch
+  clamps it to the last interior cell and registers it there. It
+  wrote the mover's particle-map entry **without checking whether
+  that cell was already occupied**. Where content rests against a
+  seam — a pile settling across it, a floor slab spanning it — the
+  occupant of the last interior cell was overwritten in the map:
+  still present in the particle list, but no longer registered, so
+  the cell's physics and later map writes corrupted the seam column
+  from then on. Reproduced headlessly: a metal floor slab spanning
+  a seam, with sand poured across it, developed a hole in the floor
+  at the seam column within 200 ticks; sand tunnelled through the
+  hole and the pile's surface dipped into a groove exactly at the
+  seam — the on-screen bar.
+- **Fix:** the clamp now checks the target cell first (in the
+  particle map, or the photon map for energy particles). If another
+  particle holds it, the move is refused — the particle stays in
+  the cell it came from, registered there, and no seam escape is
+  recorded, exactly as if the seam were a wall. If the cell is free
+  (or the mover's own), the clamp, registration and escape record
+  are unchanged. The handover machinery in `ChunkWorld` (which
+  already refused occupied destination cells) is untouched, as is
+  the touch layer.
+
+Supporting change, so this class of bug is testable headlessly:
+
+- `src/graphics/Renderer.{h,cpp}` — new
+  `Renderer::RenderChunkedWorld`, the compositing loop extracted
+  unchanged from `GameView::RenderSimulation`
+  (`src/gui/game/GameView.cpp` now calls it). The headless chunk
+  tests composite through the exact production code path.
+- `tests/chunk_tests.cpp` — three new tests (suite: 204,688 checks,
+  0 failures):
+  - *Seam clamp integrity:* the floor-and-pour scenario above;
+    afterwards the floor is intact in the map at every slab cell,
+    no sand exists below the floor inside the slab's span, no
+    particle in any chunk is orphaned from the map, and handovers
+    did occur (the seam really was exercised).
+  - *Seam flow, all four directions:* a particle driven out of each
+    edge arrives in the correct neighbour's first interior band,
+    conserved, never wrapped into the source chunk.
+  - *Compositing:* a 2×2 block of chunks filled completely with
+    metal composites pixel-identical to the chunks' own renders at
+    four camera positions; at the aligned camera there is no black
+    pixel anywhere in the window (the seam columns and rows
+    included), and sampling the composite through the game view's
+    non-integer zoom sampler (zoom 1.5) shows no fully-black column
+    or row.

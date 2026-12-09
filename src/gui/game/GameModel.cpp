@@ -117,6 +117,20 @@ GameModel::GameModel(GameView *newView):
 	rendererSettings.gridCheckerboard = prefs.Get("Renderer.GridCheckerboard", false);
 	threadedRendering = prefs.Get("Renderer.SeparateThread", true);
 
+	// [port v100.2.5] World mode (persisted, default infinite): in
+	// standard mode the classic single screen becomes the active
+	// simulation before the settings below are applied, so they land
+	// on it exactly as they land on the focus chunk in infinite mode.
+	infiniteMode = prefs.Get("World.InfiniteMode", true);
+	if (!infiniteMode)
+	{
+		standardSim = Simulation::Factory();
+		standardSim->frameTime = frameTime.get();
+		sim->useLuaCallbacks = false;
+		sim = standardSim.get();
+		sim->useLuaCallbacks = true;
+	}
+
 	//Load config into simulation
 	edgeMode = prefs.Get("Simulation.EdgeMode", NUM_EDGEMODES, EDGE_VOID);
 	sim->SetEdgeMode(edgeMode);
@@ -872,7 +886,11 @@ void GameModel::SetSave(std::unique_ptr<SaveInfo> newSave, bool invertIncludePre
 		SaveToSimParameters(*saveData);
 		// [port] A standard save cannot represent the chunked world; it is
 		// imported into a fresh world's origin chunk (design note section 10).
-		ResetWorld();
+		// [port v100.2.5] In standard mode it loads into the single screen.
+		if (infiniteMode)
+		{
+			ResetWorld();
+		}
 		sim->clear_sim();
 		view->PauseRendererThread();
 		ren->ClearAccumulation();
@@ -925,6 +943,12 @@ void GameModel::SetSaveFile(std::unique_ptr<SaveFile> newSave, bool invertInclud
 	// world instead of a single simulation.
 	if (currentFile && currentFile->HasWorldData())
 	{
+		// [port v100.2.5] World data only exists in infinite mode;
+		// opening a .ptw switches to it (fresh) and loads there.
+		if (!infiniteMode)
+		{
+			SetInfiniteMode(true);
+		}
 		view->PauseRendererThread();
 		ren->ClearAccumulation();
 		if (!LoadWorldData(currentFile->GetWorldData()))
@@ -941,7 +965,11 @@ void GameModel::SetSaveFile(std::unique_ptr<SaveFile> newSave, bool invertInclud
 		auto *saveData = currentFile->GetGameSave();
 		SaveToSimParameters(*saveData);
 		// [port] Import-at-origin, as in SetSave.
-		ResetWorld();
+		// [port v100.2.5] In standard mode it loads into the single screen.
+		if (infiniteMode)
+		{
+			ResetWorld();
+		}
 		sim->clear_sim();
 		view->PauseRendererThread();
 		ren->ClearAccumulation();
@@ -1243,7 +1271,11 @@ void GameModel::ClearSimulation()
 {
 	// [port] Clearing means a fresh chunked world; the defaults below are
 	// then applied to its origin chunk.
-	ResetWorld();
+	// [port v100.2.5] In standard mode it just clears the single screen.
+	if (infiniteMode)
+	{
+		ResetWorld();
+	}
 	//Load defaults
 	sim->gravityMode = GRAV_VERTICAL;
 	sim->customGravityX = 0.0f;
@@ -1774,6 +1806,10 @@ void GameModel::AfterSim()
 
 void GameModel::RefreshFocusSim()
 {
+	if (!infiniteMode)
+	{
+		return; // [port v100.2.5] standard mode: `sim` is the single screen
+	}
 	world.SetFrameTime(frameTime.get());
 	world.SetActiveBox(worldCam);
 	auto *focus = world.FocusSim(worldCam);
@@ -1794,6 +1830,10 @@ void GameModel::RefreshFocusSim()
 
 void GameModel::SetWorldOrigin(Vec2<int> newOrigin)
 {
+	if (!infiniteMode)
+	{
+		return; // [port v100.2.5] standard mode has no world camera
+	}
 	// Snap to CELL multiples: stamp placement works in block (CELL)
 	// coordinates and expects the frame to stay block-aligned.
 	newOrigin.X -= ((newOrigin.X % CELL) + CELL) % CELL;
@@ -1954,10 +1994,71 @@ void GameModel::TickWorld()
 {
 	FrameTime::Span span(frameTime.get(), "GameModel::TickWorld");
 	CommandInterface::Ref().HandleEvent(BeforeSimEvent{});
+	if (!infiniteMode)
+	{
+		// [port v100.2.5] Standard mode: the classic single-simulation
+		// tick, exactly the sequence upstream runs per frame.
+		sim->frameTime = frameTime.get();
+		sim->BeforeSim(true);
+		sim->UpdateParticles(0, NPART);
+		sim->AfterSim();
+		CommandInterface::Ref().HandleEvent(AfterSimEvent{});
+		return;
+	}
 	RefreshFocusSim();
 	world.TickAll();
 	CommandInterface::Ref().HandleEvent(AfterSimEvent{});
 	RefreshFocusSim();
+}
+
+void GameModel::SetInfiniteMode(bool newInfinite)
+{
+	if (newInfinite == infiniteMode)
+	{
+		return;
+	}
+	// [port v100.2.5] Switching modes starts the newly selected world
+	// fresh — the options UI says so in plain words. The current
+	// simulation settings carry over; the particles do not.
+	bool ng = sim && sim->grav;
+	int aheat = sim ? sim->aheat_enable : 0;
+	int pretty = sim ? sim->pretty_powder : 0;
+	// Undo snapshots belong to the old mode's simulation; a fresh
+	// world starts with a fresh history.
+	history.clear();
+	historyPosition = 0;
+	historyCurrent.reset();
+	infiniteMode = newInfinite;
+	GlobalPrefs::Ref().Set("World.InfiniteMode", infiniteMode);
+	if (infiniteMode)
+	{
+		standardSim.reset();
+		ResetWorld();
+	}
+	else
+	{
+		standardSim = Simulation::Factory();
+		standardSim->frameTime = frameTime.get();
+		sim->useLuaCallbacks = false;
+		sim = standardSim.get();
+		sim->useLuaCallbacks = true;
+		worldCam = { 0, 0 }; // no world camera in standard mode
+		notifySimulationChanged();
+	}
+	SetEdgeMode(edgeMode);
+	sim->air->ambientAirTemp = ambientAirTemp;
+	sim->air->edgePressure = edgePressure;
+	sim->air->edgeVelocityX = edgeVelocityX;
+	sim->air->edgeVelocityY = edgeVelocityY;
+	sim->air->vorticityCoeff = vorticityCoeff;
+	sim->air->convectionMode = convectionMode;
+	SetDecoSpace(decoSpace);
+	if (ng)
+	{
+		sim->EnableNewtonianGravity(true);
+	}
+	sim->aheat_enable = aheat;
+	sim->pretty_powder = pretty;
 }
 
 void GameModel::ResetWorld()

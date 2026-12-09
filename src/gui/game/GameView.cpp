@@ -2186,6 +2186,26 @@ void GameView::RenderSimulation(const RenderableSimulation &sim, bool handleEven
 	// Renderer::RenderChunkedWorld, unchanged, so the headless chunk
 	// tests composite through this exact code path.
 	auto *model = c->GetGameModel();
+	if (!model->IsInfiniteMode())
+	{
+		// [port v100.2.5] Standard mode: the classic single-screen
+		// render — the same call sequence RenderChunkedWorld runs per
+		// chunk, run once for the one simulation.
+		ren->sim = &sim;
+		if (handleEvents)
+		{
+			c->BeforeSimDraw();
+		}
+		ren->Clear();
+		ren->RenderBackground();
+		{
+			auto &sd = SimulationData::Ref();
+			std::unique_lock lk(sd.elementGraphicsMx);
+			ren->RenderSimulation();
+		}
+		ren->sim = nullptr;
+		return;
+	}
 	auto cam = model->GetWorldOrigin();
 	auto &world = model->GetWorld();
 	if (handleEvents)
@@ -2700,11 +2720,18 @@ void GameView::OnDraw()
 			// resident/sleeping chunks, total particles, camera position.
 			{
 				auto *model = c->GetGameModel();
-				auto &diag = model->GetWorld().GetDiagnostics();
-				auto camPos = model->GetWorldOrigin();
-				fpsInfo << "\nWorld: " << diag.residentChunks << " chunks resident, "
-				        << diag.sleepingChunks << " asleep, " << diag.totalParticles
-				        << " parts, cam (" << camPos.X << ", " << camPos.Y << ")";
+				if (model->IsInfiniteMode())
+				{
+					auto &diag = model->GetWorld().GetDiagnostics();
+					auto camPos = model->GetWorldOrigin();
+					fpsInfo << "\nWorld: " << diag.residentChunks << " chunks resident, "
+					        << diag.sleepingChunks << " asleep, " << diag.totalParticles
+					        << " parts, cam (" << camPos.X << ", " << camPos.Y << ")";
+				}
+				else
+				{
+					fpsInfo << "\nWorld: standard (single screen)";
+				}
 			}
 		}
 		if ((std::holds_alternative<HdispLimitAuto>(rendererSettings->wantHdispLimitMin) ||

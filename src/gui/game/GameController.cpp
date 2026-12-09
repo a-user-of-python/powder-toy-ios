@@ -256,6 +256,16 @@ void GameController::PlaceSave(ui::Point position)
 	if (placeSave)
 	{
 		HistorySnapshot();
+		if (!gameModel->IsInfiniteMode())
+		{
+			// [port v100.2.5] Standard mode: the classic single-screen
+			// stamp placement, exactly as upstream.
+			gameModel->GetSimulation()->Load(placeSave, !gameView->ShiftBehaviour(), { position.X, position.Y });
+			gameModel->SetPaused(placeSave->paused | gameModel->GetPaused());
+			Client::Ref().MergeStampAuthorInfo(placeSave->authors);
+			gameModel->SetPlaceSave(nullptr);
+			return;
+		}
 		// [port] Chunked world: the stamp lands at its world position,
 		// split over every chunk it intersects; Simulation::Load clips
 		// per chunk (v100.2.0). `position` is in block coordinates.
@@ -422,6 +432,13 @@ namespace
 	std::vector<ChunkTarget> WorldTargets(GameModel *model, Vec2<int> wMin, Vec2<int> wMax)
 	{
 		std::vector<ChunkTarget> out;
+		if (!model->IsInfiniteMode())
+		{
+			// [port v100.2.5] Standard mode: the frame IS the single
+			// simulation's coordinate space.
+			out.push_back({ model->GetSimulation(), { 0, 0 } });
+			return out;
+		}
 		auto c0 = ChunkWorld::ChunkOf(wMin.X, wMin.Y);
 		auto c1 = ChunkWorld::ChunkOf(wMax.X, wMax.Y);
 		for (int cy = c0.second; cy <= c1.second; cy++)
@@ -436,6 +453,10 @@ namespace
 
 	ChunkTarget WorldTargetAt(GameModel *model, Vec2<int> framePoint)
 	{
+		if (!model->IsInfiniteMode())
+		{
+			return { model->GetSimulation(), { 0, 0 } };
+		}
 		auto w = framePoint + model->GetWorldOrigin();
 		auto c = ChunkWorld::ChunkOf(w.X, w.Y);
 		return ToTarget(model, c.first, c.second);
@@ -448,6 +469,10 @@ namespace
 
 	SimulationSample WorldSampleAt(GameModel *model, Vec2<int> framePoint)
 	{
+		if (!model->IsInfiniteMode())
+		{
+			return model->GetSimulation()->GetSample(framePoint.X, framePoint.Y);
+		}
 		auto w = framePoint + model->GetWorldOrigin();
 		auto c = ChunkWorld::ChunkOf(w.X, w.Y);
 		auto *sim = model->GetWorld().ResidentSim(c.first, c.second);
@@ -1422,7 +1447,11 @@ void GameController::OpenLocalSaveWindow(bool asCurrent)
 			tempSave->SetGameSave(std::move(gameSave));
 			// [port] The file on disk is the whole chunked world (.ptw);
 			// the GameSave above only feeds the thumbnail (v100.2.0).
-			tempSave->SetWorldData(gameModel->SerialiseWorld());
+			// [port v100.2.5] Standard mode saves the classic .cps only.
+			if (gameModel->IsInfiniteMode())
+			{
+				tempSave->SetWorldData(gameModel->SerialiseWorld());
+			}
 			new LocalSaveActivity(std::move(tempSave), [this](auto file) {
 				gameModel->SetSaveFile(std::move(file), gameView->ShiftBehaviour());
 			});
@@ -1441,7 +1470,7 @@ void GameController::OpenLocalSaveWindow(bool asCurrent)
 			Platform::MakeDirectory(LOCAL_SAVE_DIR);
 			// [port] Overwriting a world save writes the TPTW container,
 			// not a single-chunk OPS serialisation (v100.2.0).
-			bool isWorldFile = gameModel->GetSaveFile()->HasWorldData();
+			bool isWorldFile = gameModel->GetSaveFile()->HasWorldData() && gameModel->IsInfiniteMode();
 			std::vector<char> saveData;
 			if (isWorldFile)
 			{
@@ -1951,7 +1980,7 @@ bool GameController::ThreadedRenderingAllowed()
 	// [port] Threaded rendering is disabled once the world has more than
 	// one chunk: the composited view reads several chunk simulations
 	// while the world tick writes them (v100.2.0).
-	return gameModel->GetThreadedRendering() && !GetPaused() && !commandInterface->HaveSimGraphicsEventHandlers() && gameModel->GetWorld().ChunkCount() <= 1;
+	return gameModel->GetThreadedRendering() && !GetPaused() && !commandInterface->HaveSimGraphicsEventHandlers() && (!gameModel->IsInfiniteMode() || gameModel->GetWorld().ChunkCount() <= 1);
 }
 
 void GameController::ShiftWorldCameraCells(int dx, int dy)

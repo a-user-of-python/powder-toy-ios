@@ -77,6 +77,15 @@ private:
 	Simulation *sim = nullptr;
 	Vec2<int> worldCam = { 0, 0 }; // world cell coords of the frame's top-left cell
 
+	// [port v100.2.5] World mode toggle: infiniteMode (default, the
+	// setting "World.InfiniteMode") runs the chunked world above;
+	// standard mode runs the classic single 612x384 screen in
+	// standardSim, ticked/rendered/saved exactly as upstream. `sim`
+	// points at the active simulation in both modes. Switching modes
+	// starts the newly selected world fresh (see SetInfiniteMode).
+	bool infiniteMode = true;
+	std::unique_ptr<Simulation> standardSim;
+
 	// [port] Sim view zoom (v100.2.1, third touch verdict): the pinch
 	// zoom applies ONLY to the simulation area. v100.1.4 implemented
 	// it in the SDL renderer's whole-screen present transform, so the
@@ -397,6 +406,9 @@ public:
 	void TickWorld();
 	// Reset to a single empty origin chunk; camera returns to the origin.
 	void ResetWorld();
+	// [port v100.2.5] World mode toggle (see the standardSim member).
+	bool IsInfiniteMode() const { return infiniteMode; }
+	void SetInfiniteMode(bool newInfinite);
 	std::vector<char> SerialiseWorld();
 	bool LoadWorldData(const std::vector<char> &data);
 

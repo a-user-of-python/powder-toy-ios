@@ -24,6 +24,7 @@
 #include "SimulationConfig.h"
 #include "Particle.h"
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <utility>
@@ -51,6 +52,10 @@ public:
 		uint64_t lastActiveTick = 0;
 		uint64_t activityChecksum = 0;
 		bool checksumValid = false;
+		// [port v100.2.4] Ghost slots installed in this chunk's frame
+		// by the halo for the tick currently running (v100.2.5: per
+		// chunk, so ticks can run in parallel).
+		std::vector<int> haloSlots;
 	};
 
 	struct Diagnostics
@@ -68,6 +73,9 @@ public:
 		// the particle array had no room left for them.
 		uint64_t haloGhosts = 0;
 		uint64_t haloShortfalls = 0;
+		// [port v100.2.5] Cumulative chunk-ticks skipped by the idle
+		// fast path (empty chunk, air at its fixed point).
+		uint64_t idleSkips = 0;
 	};
 
 private:
@@ -101,11 +109,35 @@ private:
 	// copied frame values), InstallHaloParticles after it (BeforeSim
 	// rebuilds the particle map from the real particles, which would
 	// erase ghost registrations), RemoveHalo right after the tick.
+	// Returns the number of ghosts installed.
 	void InstallHaloFields(Simulation &sim, int cx, int cy);
-	void InstallHaloParticles(Simulation &sim, int cx, int cy);
-	void RemoveHalo(Simulation &sim);
-	std::vector<int> haloSlots; // ghost slots of the chunk currently ticking
-	uint64_t haloTickGhosts = 0; // ghosts installed so far in this TickAll
+	int InstallHaloParticles(Chunk &chunk, int cx, int cy, uint64_t &shortfalls);
+	void RemoveHalo(Chunk &chunk);
+	// [port v100.2.5] Parallel ticking: a small persistent thread
+	// pool runs the per-chunk phases of TickAll. The phases are
+	// barrier-separated and every cross-chunk read happens where the
+	// source state is fully written, so the result is identical for
+	// any thread count (asserted by the test suite).
+	struct Pool;
+	std::unique_ptr<Pool> pool;
+	int poolThreads = 0; // worker count the pool was built with
+	int threadCount = 0; // 0 = hardware concurrency (clamped), 1 = serial
+	int EffectiveThreads() const;
+	// [port v100.2.5] Test hook: when >= 0, every Simulation this
+	// world creates (including chunks spawned mid-run by falling
+	// particles) gets a deterministic per-chunk RNG seed instead of
+	// upstream's time(nullptr) seeding, so a test can replay a world
+	// exactly. The game never sets this.
+	int rngSeedBase = -1;
+	void ApplyRngSeed(Simulation *sim, int cx, int cy) const;
+	void ParallelFor(int n, const std::function<void(int)> &fn);
+	// [port v100.2.5] Idle fast path: a chunk with no particles, no
+	// pending EMP trigger, no Newtonian gravity and air exactly at
+	// its fixed point (no pressure/velocity anywhere, heat at
+	// ambient) provably ticks to itself, so its tick is skipped
+	// until a handover, a tool write or the seam exchange gives it
+	// something to do (all of which change the scanned state).
+	bool ChunkIsIdleEligible(const Chunk &chunk) const;
 	void DrainEscapes(Simulation &src, int srcCx, int srcCy);
 	void SleepChunk(Chunk &chunk, int cx, int cy, bool force);
 	bool ChunkIsEmpty(const Chunk &chunk) const;
@@ -178,9 +210,19 @@ public:
 	// only force-sleeps chunks outside it).
 	void SetActiveBox(Vec2<int> cam);
 
-	// One full world tick: every resident chunk ticks once in (cy, cx)
-	// order, then seam exchanges, then residency management.
+	// One full world tick: every resident chunk ticks once (the
+	// per-chunk phases may run in parallel; seam exchanges and
+	// residency management are sequential, in (cy, cx) order).
 	void TickAll();
+	// [port v100.2.5] Worker threads for the parallel tick phases;
+	// 0 (default) = hardware concurrency clamped to [1, 8]. The tick
+	// result does not depend on this number.
+	void SetThreadCount(int n) { threadCount = n; }
+	// [port v100.2.5] See rngSeedBase. -1 (default) = upstream
+	// time-based seeding. Also reseeds every currently resident
+	// simulation (Reset() creates the origin chunk before a test
+	// can set this).
+	void SetRngSeedBase(int base);
 
 	uint64_t GetTickCount() const { return tickCount; }
 	void SetTickCount(uint64_t newTickCount) { tickCount = newTickCount; }

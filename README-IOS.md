@@ -133,6 +133,20 @@ the desktop `.cps` format cannot describe an endless world. Opening a
 desktop save still works: it starts a fresh world with that save in
 the origin chunk. Saving from the local save dialog writes `.ptw`.
 
+Port v100.2.5 sped the world up and added a way back to the classic
+game. Chunks now simulate in parallel on all the device's cores
+(empty chunks with still air skip their turn entirely), which a
+headless benchmark of ~145,000 falling particles puts at roughly a
+tenth faster on a shared test machine — the iPad's cores are its
+own, so it should gain more; that part is unmeasured until it runs
+on a device. And in **Options → Infinite world** you can switch the
+endless world off: standard mode is the original single 612×384
+screen, upstream rules and all, saving in the desktop `.cps`
+format. Switching modes clears the current simulation and starts
+the selected world empty — your settings carry over, your
+particles don't — and opening a `.ptw` save switches you back to
+the infinite world automatically.
+
 ## Apple Pencil
 
 An Apple Pencil (including Pencil Pro) works throughout the app — menus,

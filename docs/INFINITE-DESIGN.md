@@ -514,3 +514,48 @@ Recorded for port v100.2.4 (seventh device test):
    empty-frame build lost particles at seams in this scenario;
    the halo build conserves exactly over 300 ticks and its TPTW
    round-trip is exact).
+
+Recorded for port v100.2.5:
+
+11. **The tick is phased, and the per-chunk phases run in
+    parallel.** Through v100.2.4, `TickAll` ticked chunks one at a
+    time in (cy, cx) order, each chunk running the full
+    halo → BeforeSim → update → drain sequence before the next
+    began. v100.2.5 restructures the same operations into
+    barrier-separated phases across all resident chunks — halo
+    field copies, then every `BeforeSim`, then halo particle
+    installs, then every particle update (halo removed and
+    `AfterSim` inside the same phase), then the escape drain,
+    seam exchange and residency sequentially as before — and the
+    per-chunk phases run on a thread pool. Every cross-chunk read
+    happens where the source state is fully written, so the result
+    is independent of thread scheduling; the suite proves it with
+    a determinism test (identical worlds at 1 and 4 threads end
+    bitwise identical after 300 ticks, air included). Two ordering
+    consequences, both inside the §9 "up to one tick late" bound:
+    halo snapshots are now uniformly post-`BeforeSim` (the serial
+    order mixed a neighbour's pre- and post-tick states depending
+    on tick order), and escapes drain after all chunks have ticked
+    rather than after each chunk. A chunk that provably ticks to
+    itself — no particles, no pending EMP trigger, no Newtonian
+    gravity, air exactly at its fixed point — skips its tick until
+    a handover, tool write or seam exchange touches it; broader
+    settled-chunk throttling and air skipping were considered and
+    rejected as behaviour changes, not optimisations. A
+    deterministic-seed hook (`ChunkWorld::SetRngSeedBase`, never
+    set by the game) exists because upstream seeds each simulation
+    from `time(nullptr)` — including chunks spawned mid-run — which
+    otherwise makes exact replay comparisons impossible.
+
+12. **Standard mode: the world is optional.** The chunked world
+    remains the default, but Options can switch it off, in which
+    case `GameModel` runs a single standalone `Simulation` — the
+    classic 612×384 screen — through the pre-v100.2.0 paths
+    (single-sim tick, classic render, `.cps` saves, upstream edge
+    rules). Switching starts the selected world fresh; settings
+    carry over, particles and undo history do not; the choice
+    persists as the `World.InfiniteMode` preference. Nothing in
+    §§1–11 changes: the world object still exists in standard
+    mode, it is simply not ticked, rendered or saved until the
+    user switches back (which also starts it fresh) or opens a
+    `.ptw`, which switches and loads.

@@ -3,15 +3,144 @@
 // equivalent. Everything here is a storage / activation / composition
 // layer around unmodified upstream Simulation instances.
 #include "ChunkWorld.h"
+#include "Air.h"
 #include "Simulation.h"
 #include "SimulationData.h"
 #include "ElementClasses.h"
 #include "Misc.h"
 #include "client/GameSave.h"
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <set>
+#include <thread>
+
+// [port v100.2.5] Thread pool for the parallel tick phases. A tiny
+// persistent fork-join pool: ParallelFor publishes an index range
+// and a function; workers and the calling thread drain indices from
+// an atomic counter; completion is counted down under a mutex. The
+// function for an index must only touch that index's chunk (and, in
+// the halo phases, read neighbours whose state is barrier-stable) —
+// TickAll's phase structure is what makes the result independent of
+// how the indices are distributed over threads.
+struct ChunkWorld::Pool
+{
+	std::vector<std::thread> workers;
+	std::mutex m;
+	std::condition_variable cvWork;
+	std::condition_variable cvDone;
+	const std::function<void(int)> *job = nullptr;
+	int jobN = 0;
+	std::atomic<int> next{ 0 };
+	int remaining = 0; // items of the current job not yet completed
+	int inDrain = 0;   // workers currently draining the current job
+	bool stop = false;
+
+	explicit Pool(int workerCount)
+	{
+		for (int i = 0; i < workerCount; i++)
+			workers.emplace_back([this] { Loop(); });
+	}
+	~Pool()
+	{
+		{
+			std::lock_guard lk(m);
+			stop = true;
+		}
+		cvWork.notify_all();
+		for (auto &w : workers)
+			w.join();
+	}
+	void Loop()
+	{
+		while (true)
+		{
+			const std::function<void(int)> *j;
+			int n;
+			{
+				std::unique_lock lk(m);
+				cvWork.wait(lk, [&] { return stop || job; });
+				if (stop)
+					return;
+				// Claim the job in the same critical section that
+				// evaluated the predicate: Run cannot finish (and
+				// clear `job`) while a claim is outstanding, because
+				// its completion predicate requires inDrain == 0.
+				j = job;
+				n = jobN;
+				inDrain++;
+			}
+			Drain(j, n);
+			std::lock_guard lk(m);
+			if (--inDrain == 0 && remaining == 0)
+				cvDone.notify_all();
+		}
+	}
+	void Drain(const std::function<void(int)> *j, int n)
+	{
+		while (true)
+		{
+			int i = next.fetch_add(1, std::memory_order_relaxed);
+			if (i >= n)
+				return;
+			(*j)(i);
+			std::lock_guard lk(m);
+			if (--remaining == 0 && inDrain == 0)
+				cvDone.notify_all();
+		}
+	}
+	void Run(int n, const std::function<void(int)> &fn)
+	{
+		if (workers.empty() || n <= 1)
+		{
+			for (int i = 0; i < n; i++)
+				fn(i);
+			return;
+		}
+		{
+			std::lock_guard lk(m);
+			job = &fn;
+			jobN = n;
+			next.store(0, std::memory_order_relaxed);
+			remaining = n;
+		}
+		cvWork.notify_all();
+		Drain(&fn, n); // the calling thread works too (not counted in inDrain)
+		std::unique_lock lk(m);
+		cvDone.wait(lk, [&] { return remaining == 0 && inDrain == 0; });
+		job = nullptr;
+	}
+};
+
+int ChunkWorld::EffectiveThreads() const
+{
+	if (threadCount > 0)
+		return threadCount;
+	unsigned hw = std::thread::hardware_concurrency();
+	if (!hw)
+		return 1;
+	return int(std::min(8u, hw));
+}
+
+void ChunkWorld::ParallelFor(int n, const std::function<void(int)> &fn)
+{
+	int threads = EffectiveThreads();
+	if (threads <= 1 || n <= 1)
+	{
+		for (int i = 0; i < n; i++)
+			fn(i);
+		return;
+	}
+	if (!pool || poolThreads != threads - 1)
+	{
+		pool = std::make_unique<Pool>(threads - 1);
+		poolThreads = threads - 1;
+	}
+	pool->Run(n, fn);
+}
 
 ChunkWorld::ChunkWorld() = default;
 ChunkWorld::~ChunkWorld() = default;
@@ -24,12 +153,27 @@ void ChunkWorld::SetFrameTime(FrameTime *newFrameTime)
 			chunk.sim->frameTime = newFrameTime;
 }
 
+void ChunkWorld::ApplyRngSeed(Simulation *sim, int cx, int cy) const
+{
+	if (rngSeedBase >= 0)
+		sim->rng.seed(unsigned(rngSeedBase + cx * 131 + cy * 17));
+}
+
+void ChunkWorld::SetRngSeedBase(int base)
+{
+	rngSeedBase = base;
+	for (auto &[key, chunk] : chunks)
+		if (chunk.sim)
+			ApplyRngSeed(chunk.sim.get(), KeyCx(key), KeyCy(key));
+}
+
 ChunkWorld::Chunk &ChunkWorld::CreateChunk(int cx, int cy)
 {
 	auto &chunk = chunks[Key(cx, cy)];
 	chunk.sim = Simulation::Factory();
 	chunk.sim->frameTime = frameTime;
 	chunk.sim->inChunkWorld = true;
+	ApplyRngSeed(chunk.sim.get(), cx, cy);
 	chunk.snapshot.reset();
 	chunk.lastActiveTick = tickCount;
 	chunk.checksumValid = false;
@@ -64,6 +208,7 @@ Simulation *ChunkWorld::WriteSim(int cx, int cy)
 		chunk.sim = Simulation::Factory();
 		chunk.sim->frameTime = frameTime;
 		chunk.sim->inChunkWorld = true;
+		ApplyRngSeed(chunk.sim.get(), cx, cy);
 		if (chunk.snapshot)
 		{
 			chunk.sim->Load(chunk.snapshot.get(), true, { 0, 0 });
@@ -161,6 +306,32 @@ void ChunkWorld::SleepChunk(Chunk &chunk, int cx, int cy, bool force)
 		diag.forceSleeps++;
 }
 
+bool ChunkWorld::ChunkIsIdleEligible(const Chunk &chunk) const
+{
+	const auto &sim = *chunk.sim;
+	if (sim.parts.active != 0 || sim.emp_trigger_count != 0)
+		return false;
+	if (sim.grav) // Newtonian gravity state lives outside the scanned arrays
+		return false;
+	// Air exactly at its fixed point: no pressure, velocity or force
+	// anywhere and heat at ambient throughout. update_air/update_airh
+	// on such a state reproduce it exactly (every diffusion term is
+	// a difference of equals and every source term needs a particle
+	// or a gradient), and with no particles there is nothing else
+	// for a tick to do — so skipping the tick is a no-op, not an
+	// approximation. The scan runs only for particle-free chunks
+	// (the first check short-circuits all others).
+	float ambient = sim.air->ambientAirTemp;
+	for (int by = 0; by < YCELLS; by++)
+		for (int bx = 0; bx < XCELLS; bx++)
+		{
+			if (sim.pv[by][bx] != 0.0f || sim.vx[by][bx] != 0.0f || sim.vy[by][bx] != 0.0f ||
+			    sim.fvx[by][bx] != 0.0f || sim.fvy[by][bx] != 0.0f || sim.hv[by][bx] != ambient)
+				return false;
+		}
+	return true;
+}
+
 void ChunkWorld::TickAll()
 {
 	tickCount++;
@@ -169,35 +340,84 @@ void ChunkWorld::TickAll()
 	// so outward-moving frame particles are handed over before any
 	// chunk ticks, while they still exist.
 	HandoversFromAll();
-	haloTickGhosts = 0;
-	// Deterministic order: the map key packs (cy, cx), so iteration is
-	// cy-major, cx-minor, as the design note specifies.
+	// [port v100.2.5] The tick runs in barrier-separated phases so
+	// the per-chunk work can execute on the thread pool with a
+	// result identical to any other thread count (the suite asserts
+	// 1 vs many threads on a mixed-content world):
+	//   A1 halo fields      (reads neighbours' air: last round's state)
+	//   A2 BeforeSim        (own sim only)
+	//   B  halo particles   (reads neighbours' post-BeforeSim maps;
+	//                        writes only its own frame and ghost slots)
+	//   C  UpdateParticles, halo removal, AfterSim (own sim only)
+	//   D  escape drain     (sequential, (cy, cx) order, as before)
+	// Every cross-chunk read happens in a phase where the source
+	// state is fully written. One deliberate change from the serial
+	// v100.2.4 order: the halo now snapshots every neighbour
+	// uniformly as of this round's BeforeSim, instead of mixing
+	// pre- and post-tick neighbour states by tick order — the
+	// documented one-tick staleness (design note section 12 item
+	// 10) now applies symmetrically. Escaped particles likewise
+	// arrive after all chunks have ticked rather than mid-round;
+	// they were already specified as up to one tick late.
+	// Chunks passing ChunkIsIdleEligible sit out A1–D entirely.
+	struct Work
+	{
+		Chunk *chunk;
+		int cx, cy;
+		bool idle;
+	};
+	std::vector<Work> work;
 	for (auto &[key, chunk] : chunks)
 	{
 		if (!chunk.sim)
 			continue;
-		int cx = KeyCx(key), cy = KeyCy(key);
-		// [port v100.2.4] Seam halo (ghost cells, design note section
-		// 12 item 10): the frame's air/heat values are copied from the
-		// neighbours before BeforeSim, whose air update consumes
-		// them; the ghost particles go in right after BeforeSim,
-		// whose map rebuild would otherwise erase their registrations
-		// (it rebuilds from the real particles alone); both come out
-		// again before the chunk is handed back, so nothing outside
-		// the tick — rendering, tools, saves, snapshots — ever sees
-		// a ghost.
-		InstallHaloFields(*chunk.sim, cx, cy);
-		chunk.sim->BeforeSim(true);
-		InstallHaloParticles(*chunk.sim, cx, cy);
-		chunk.sim->UpdateParticles(0, NPART);
-		// Particles whose moves ended at this chunk's frame were
-		// recorded as seam escapes by Simulation::move(); hand them
-		// over now, before the next chunk ticks.
-		DrainEscapes(*chunk.sim, cx, cy);
-		RemoveHalo(*chunk.sim);
-		chunk.sim->AfterSim();
+		bool idle = ChunkIsIdleEligible(chunk);
+		if (idle)
+			diag.idleSkips++;
+		work.push_back({ &chunk, KeyCx(key), KeyCy(key), idle });
 	}
-	diag.haloGhosts = haloTickGhosts;
+	int n = int(work.size());
+	ParallelFor(n, [&](int i) {
+		auto &w = work[i];
+		if (!w.idle)
+			InstallHaloFields(*w.chunk->sim, w.cx, w.cy);
+	});
+	ParallelFor(n, [&](int i) {
+		auto &w = work[i];
+		if (!w.idle)
+			w.chunk->sim->BeforeSim(true);
+	});
+	std::vector<int> ghostCounts(n, 0);
+	std::vector<uint64_t> shortfalls(n, 0);
+	ParallelFor(n, [&](int i) {
+		auto &w = work[i];
+		if (!w.idle)
+			ghostCounts[i] = InstallHaloParticles(*w.chunk, w.cx, w.cy, shortfalls[i]);
+	});
+	uint64_t ghosts = 0, shortfallSum = 0;
+	for (int i = 0; i < n; i++)
+	{
+		ghosts += uint64_t(ghostCounts[i]);
+		shortfallSum += shortfalls[i];
+	}
+	diag.haloGhosts = ghosts;
+	diag.haloShortfalls += shortfallSum;
+	ParallelFor(n, [&](int i) {
+		auto &w = work[i];
+		if (w.idle)
+			return;
+		w.chunk->sim->UpdateParticles(0, NPART);
+		RemoveHalo(*w.chunk);
+		w.chunk->sim->AfterSim();
+	});
+	// Particles whose moves ended at a chunk's frame were recorded
+	// as seam escapes by Simulation::move(); hand them over now, in
+	// the deterministic (cy, cx) order the map iteration gave.
+	for (auto &w : work)
+	{
+		if (!w.idle)
+			DrainEscapes(*w.chunk->sim, w.cx, w.cy);
+	}
 	DoAirAndHeatExchange();
 
 	// Residency management: sleep chunks outside the active box that have
@@ -371,9 +591,12 @@ void ChunkWorld::InstallHaloFields(Simulation &sim, int cx, int cy)
 	}
 }
 
-void ChunkWorld::InstallHaloParticles(Simulation &sim, int cx, int cy)
+int ChunkWorld::InstallHaloParticles(Chunk &chunk, int cx, int cy, uint64_t &shortfalls)
 {
+	auto &sim = *chunk.sim;
+	auto &haloSlots = chunk.haloSlots;
 	haloSlots.clear();
+	int installed = 0;
 	// The 8 neighbours, indexed [dy + 1][dx + 1]; null when absent
 	// or sleeping (that part of the frame stays empty then).
 	Simulation *nbr[3][3] = {};
@@ -386,7 +609,7 @@ void ChunkWorld::InstallHaloParticles(Simulation &sim, int cx, int cy)
 				anyNeighbour = anyNeighbour || nbr[dy + 1][dx + 1] != nullptr;
 			}
 	if (!anyNeighbour)
-		return;
+		return 0;
 
 	int cursor = NPART; // next ghost slot, descending from the array top
 	bool full = false;  // latched when the array has no room left
@@ -404,7 +627,7 @@ void ChunkWorld::InstallHaloParticles(Simulation &sim, int cx, int cy)
 			// The chunk is nearly full; degrade to a partial halo
 			// rather than collide with real particle slots.
 			full = true;
-			diag.haloShortfalls++;
+			shortfalls++;
 			return;
 		}
 		int slot = --cursor;
@@ -418,7 +641,7 @@ void ChunkWorld::InstallHaloParticles(Simulation &sim, int cx, int cy)
 		else
 			sim.pmap[ly][lx] = PMAP(slot, sp.type);
 		haloSlots.push_back(slot);
-		haloTickGhosts++;
+		installed++;
 	};
 	// Walk the frame band. A frame local names, through WorldOf, a
 	// world cell in a neighbouring chunk (frame locals map onto the
@@ -450,10 +673,13 @@ void ChunkWorld::InstallHaloParticles(Simulation &sim, int cx, int cy)
 		sim.haloBase = cursor;
 		sim.parts.allocCeiling = cursor;
 	}
+	return installed;
 }
 
-void ChunkWorld::RemoveHalo(Simulation &sim)
+void ChunkWorld::RemoveHalo(Chunk &chunk)
 {
+	auto &sim = *chunk.sim;
+	auto &haloSlots = chunk.haloSlots;
 	if (sim.haloBase >= NPART)
 	{
 		haloSlots.clear();

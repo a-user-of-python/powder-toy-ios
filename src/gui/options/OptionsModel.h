@@ -23,6 +23,9 @@ public:
 	void SetNewtonianGravity(bool state);
 	bool GetWaterEqualisation();
 	void SetWaterEqualisation(bool state);
+	// [port v100.2.5] Infinite world vs standard single-screen mode.
+	bool GetInfiniteWorld();
+	void SetInfiniteWorld(bool state);
 	bool GetShowAvatars();
 	void SetShowAvatars(bool state);
 	int GetAirMode();

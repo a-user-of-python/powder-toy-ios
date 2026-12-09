@@ -18,6 +18,7 @@ class OptionsController;
 class OptionsView: public ui::Window
 {
 	OptionsController *c{};
+	ui::Checkbox *infiniteWorld{};
 	ui::Checkbox *heatSimulation{};
 	ui::Checkbox *ambientHeatSimulation{};
 	ui::Checkbox *newtonianGravity{};

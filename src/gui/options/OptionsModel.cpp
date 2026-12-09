@@ -65,6 +65,18 @@ void OptionsModel::SetWaterEqualisation(bool state)
 	notifySettingsChanged();
 }
 
+bool OptionsModel::GetInfiniteWorld()
+{
+	return gModel->IsInfiniteMode();
+}
+
+void OptionsModel::SetInfiniteWorld(bool state)
+{
+	gModel->SetInfiniteMode(state);
+	sim = gModel->GetSimulation(); // the active simulation object changed
+	notifySettingsChanged();
+}
+
 int OptionsModel::GetAirMode()
 {
 	return sim->air->airMode;

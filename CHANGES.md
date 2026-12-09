@@ -714,3 +714,120 @@ fail on the v100.2.3 code):
   split across the seam stays put in both orientations (this
   geometry is also held by the v100.2.3 clamp refusal; the test
   pins the behaviour).
+
+## Port v100.2.5 — performance pass, and a standard-mode toggle
+
+Two independent changes, one version.
+
+### Falling particles no longer cost what they did
+
+With a lot of falling particles the infinite world lagged: a stream
+falling forever keeps spawning chunks below it, and every resident
+chunk was simulated, in full, every tick, one after another.
+
+Benchmark first (headless scene in `tests/chunk_tests.cpp`: a
+checkerboard sand slab of 144,960 particles across the top row of
+chunks, 60 timed ticks after warmup, medians of three runs,
+back-to-back on the same machine — a throttled shared VM, so the
+absolute numbers are soft; the ratios are the measurement):
+
+| build | ms/tick |
+| --- | --- |
+| v100.2.4 (serial) | 343.96 |
+| v100.2.5, 1 thread | 348.07 |
+| v100.2.5, threads = auto (4) | 312.29 |
+
+Re-measured on the shipping code on a quieter day: 254.60 ms/tick
+at one thread vs 226.22 at auto — the same ≈10–11% from threading.
+That is what this VM gives; the iPad's cores are not shared and not
+throttled, so the device gain should be larger, but it is
+**unmeasured on device** and stated as such.
+
+What was implemented:
+
+- **Parallel chunk ticking.** `ChunkWorld::TickAll` now runs in
+  barrier-separated phases (halo field copies → `BeforeSim` → halo
+  particle install → particle update → sequential escape drain →
+  seam exchange → residency), and the per-chunk phases execute on
+  a persistent thread pool sized to the hardware (clamped to 8,
+  `ChunkWorld::SetThreadCount`). Halo and handover stay
+  sequential/deterministic. Two honest semantics notes: halo
+  snapshots are now uniformly post-`BeforeSim` for every neighbour
+  (v100.2.4's serial order mixed pre- and post-tick snapshots by
+  chunk order — the "up to one tick late" bound is unchanged), and
+  escapes drain after all chunks have ticked rather than after
+  each chunk.
+- **Idle fast path.** A chunk with no particles, no pending EMP
+  trigger, no Newtonian gravity and air exactly at its fixed point
+  (no pressure/velocity anywhere, heat at ambient) provably ticks
+  to itself, so its tick is skipped. It wakes the moment a
+  handover, tool write or seam exchange touches it. In the
+  benchmark scene this barely engages (42 skips per 70 ticks —
+  falling sand disturbs the air below almost immediately); it is
+  the provably-no-op subset of settled-chunk throttling and of
+  air skipping, and it is all of either that this version claims.
+- A deterministic-seed test hook (`ChunkWorld::SetRngSeedBase`,
+  never set by the game): upstream seeds each simulation from
+  `time(nullptr)`, including chunks spawned mid-run, which made
+  exact replay comparisons impossible until the hook pinned every
+  chunk's stream.
+
+What was *not* implemented, on the profile evidence: broader
+settled-chunk throttling (anything beyond the idle subset changes
+behaviour — a settled-but-occupied chunk still conducts heat and
+equalises air, and skipping that is an approximation, not an
+optimisation); per-chunk render caching (in the falling-particle
+scenario every chunk changes every tick, so the cache would never
+hit where the lag is, and it touches the pixel-exact compositing
+path); air/heat skipping for occupied chunks (elements write the
+air fields from too many places to prove a skip is a no-op).
+
+**No simulation behaviour change is the claim, and it is tested,
+not asserted:** the whole v100.2.4 suite passes unchanged, plus a
+new determinism test — two identical 2×2 worlds (floors, sand,
+water, dust, seam-crossing bands) ticked 300 times, one serial and
+one on four threads, end **bitwise identical**: same particle
+count, same per-chunk particle states, same air state bit for bit,
+same residency. Three suite bugs found and fixed along the way,
+all in the tests rather than the engine: the determinism and
+conservation tests now pin their RNG streams through the hook
+above (both were flaky unpinned — `Reset()` creates the origin
+chunk before a test can set the hook, so its stream stayed
+time-seeded until the hook learned to reseed resident chunks;
+with every stream pinned, the conservation scene is exact and
+repeatable); the conservation count now includes sleeping
+chunks' snapshots, so a budget force-sleep can no longer
+masquerade as particle loss; and the seam-clamp test's
+below-floor scan now covers the pour's footprint around the seam
+instead of the whole slab — a seed sweep showed a grain
+occasionally (1–2 grains in about a quarter of streams) rounding
+a slab *end* and drifting under it, on the v100.2.4 build too,
+which is legitimate physics the old scan misread as tunnelling.
+Full suite on the shipping commit: **204,927 checks, 0 failures**.
+
+### Infinite / standard mode toggle
+
+Options gains an **Infinite world** checkbox:
+
+- **On (default):** the chunked endless world, exactly as before,
+  saved as `.ptw`.
+- **Off:** standard mode — the classic single 612×384 screen,
+  running one upstream `Simulation` exactly as upstream does
+  (upstream edge rules, threaded rendering allowed again, classic
+  rendering path), saved as `.cps`/`.stm`.
+
+Switching **clears the current simulation** and starts the
+selected world fresh — the checkbox's help text says so in plain
+words. Simulation *settings* (edge mode, air, temperatures,
+gravity mode, ambient heat, pretty powder) carry over; particles
+and undo history do not. The choice persists
+(`World.InfiniteMode`). Opening a `.ptw` while in standard mode
+switches to infinite (fresh) and loads it there; opening a `.cps`
+in standard mode loads it into the screen, and in infinite mode
+imports it at the origin as before. New tests pin the standard
+mode's foundations: a standalone simulation is not part of a chunk
+world, sand falls off its bottom edge and dies (upstream edge
+rule), a `.cps` save/load round-trip is exact, and the mode
+preference round-trips. The `GameModel` wiring itself is verified
+by the full app build in CI (the headless suite links the engine,
+not the GUI layer).

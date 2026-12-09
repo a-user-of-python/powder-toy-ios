@@ -147,6 +147,28 @@ the selected world empty — your settings carry over, your
 particles don't — and opening a `.ptw` save switches you back to
 the infinite world automatically.
 
+Port v100.2.6 fixes the seam under flowing sand. On the v100.2.5
+device test, sand spread at a chunk corner still piled against a
+border as if it were a wall and took about a second to fall into
+the next chunk: the transfer mechanism staged every exiting grain
+into the border's last cell first, and in a dense pile that cell
+was almost always already taken, so most crossings were refused
+before their real target was even considered. A grain's move
+across a border is now recorded with the cell it actually aimed
+at, and resolved right after the tick against the neighbour's
+finished state — placed if the cell is free, swapped with the
+cell's occupant where the ordinary rules allow a swap, and simply
+retried next tick otherwise, exactly like a blocked move inside
+one screen. New headless tests pour sand across a seam and spread
+it at a four-chunk corner against the same scenes with no seam at
+all: the flow across the border now matches (or slightly beats)
+the seamless scenes on every bulk measure — flow rate, share
+delivered, pile shape, grains stranded — and not one grain is
+lost. The honest remainder is unchanged in kind: a crossing still
+resolves at the end of the tick it was attempted in, so effects
+that cross a border can land up to one tick later than they would
+inside one screen.
+
 ## Apple Pencil
 
 An Apple Pencil (including Pencil Pro) works throughout the app — menus,

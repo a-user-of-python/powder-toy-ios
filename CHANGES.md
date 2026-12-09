@@ -831,3 +831,90 @@ rule), a `.cps` save/load round-trip is exact, and the mode
 preference round-trips. The `GameModel` wiring itself is verified
 by the full app build in CI (the headless suite links the engine,
 not the GUI layer).
+
+## Port v100.2.6 — flowing sand crosses seams (eighth device test)
+
+The device verdict on v100.2.5: sand spread near a four-chunk
+corner still piled against one seam like a wall, and took about a
+second to fall from one chunk into the next. The headless suite
+was green; its seam scenes (a static settling pile, a low-density
+expanding cloud) never ran a sustained dense particle flux across
+a seam, so they could not see it.
+
+Root cause, measured with new flowing-regime tests (a one-sided
+sand pour across a vertical seam and the corner spread, each
+against the identical scene in a standalone simulation): the
+v100.2.0–v100.2.5 transfer staged every exiting particle into the
+seam's last interior cell and recorded its escape only if that
+cell was free. For the diagonal moves powders make, the staging
+cell is a cell the grain never intended to enter, and in a dense
+pile it is almost always occupied — ~3,000 staging refusals vs
+~150 recorded escapes in a 460-tick pour — and most remaining
+attempts were refused against halo ghosts frozen at their
+snapshot occupancy. Seam flux measured 0.09–0.12 grains/tick
+against the control's 0.26–0.34, and half the grains that reached
+the seam never crossed. v100.2.4 fails identically: the design,
+not the v100.2.5 phase restructure, was the cause.
+
+Changed files:
+
+- `src/simulation/Simulation.h`, `src/simulation/Simulation.cpp`
+  - The `move()` frame branch no longer clamps/stages the mover:
+    it records a *seam crossing* (`Simulation::SeamCrossing`) with
+    the intended target, translated into neighbour coordinates,
+    and leaves the particle in its origin cell.
+  - `try_move()` records a blocked crossing when a move is
+    refused only because the target holds a halo ghost, and a
+    swap crossing when a displacement swap is refused against a
+    ghost — the attempts are no longer dropped.
+  - The `SeamEscape` queue is replaced by the crossing records;
+    seam instrumentation counters are renamed/added accordingly.
+- `src/simulation/ChunkWorld.h`, `src/simulation/ChunkWorld.cpp`
+  - `DrainEscapes` is replaced by `ProcessCrossings`, a barrier
+    step after every chunk has ticked (phase D of `TickAll`):
+    records resolve in deterministic (cy, cx) chunk order and
+    record order, in passes to a fixpoint (bounded at 8), against
+    the neighbours' live post-tick state — free target → placed;
+    swap record with a still-displaceable occupant → the two
+    particles change places across the seam; otherwise the
+    particle stays and retries next tick. Diagnostics now count
+    crossings completed / swapped / refused / stale; `handovers`
+    counts only the pre-tick frame rescue, as before that path is
+    unchanged.
+  - Ghost rules are unchanged: ghosts are never saved, counted
+    or iterated as locals; conservation is exact; nothing changes
+    away from seams; the 1-vs-N-thread determinism guarantee is
+    untouched (the barrier is sequential).
+- `tests/chunk_tests.cpp`
+  - New `flux` mode: `TestSeamFluxStream` and `TestCornerSpread`
+    as described above (flux, latency raw and wait-only, column
+    profiles, side totals, exact conservation). Test-scene floors
+    are two cells thick (a one-cell floor is tunnelled through at
+    impact speeds — upstream behaviour in both scenes, which
+    silently drained the control's grain count).
+  - Three older assertions that counted `handovers` as proof of
+    seam transfer now count all transfer kinds (the mechanism
+    changed; the verified behaviour is the same), and the corner
+    test's within-scene band check was replaced by a
+    control-relative one — the old form failed the seamless
+    control identically.
+- `.github/workflows/chunk-tests.yml` — the flux mode runs as its
+  own CI step (it takes minutes, beyond the meson test timeout).
+- `docs/INFINITE-DESIGN.md` — §5.1 rewritten for the crossing
+  mechanism; §12 item 13 records the failure, the counts, the fix
+  and the remaining approximations in full.
+
+Measured after the fix (same tests, same seeds): pour flux
+0.39–0.44 vs the control's 0.25–0.30 grains/tick; crossing
+latency median 2–3 ticks vs 2; wait-only latency (ticks not
+descending) median 1 in both, p95 4–7 vs 3; grains never crossing
+0.11–0.13 vs 0.12; the east side receives more than the control's
+share; the corner spread is statistically identical to its
+control; conservation exact in every scene. Full suite: 204,927
+checks, 0 failures; flux suite: 52 checks, 0 failures. One
+qualification, stated plainly: the raw crossing-latency p95 is
+21–33 ticks in the world vs 5–6 in the control — the difference
+is descent time along the pile face (in the control a grain
+crosses the imaginary line mid-face; at a real seam those same
+face steps are crossings), which is why the tests gate on the
+wait-only p95 and print both numbers.

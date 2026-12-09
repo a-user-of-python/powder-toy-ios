@@ -1210,6 +1210,20 @@ int Simulation::try_move(int i, int x, int y, int nx, int ny)
 	auto &elements = sd.elements;
 	if (!e) //if no movement
 	{
+		if (r && IsHalo(ID(r)))
+		{
+			seamGhostBlocks++; // [port v100.2.6] instrumentation: refused by a ghost-occupied target
+			// [port v100.2.6] Record a blocked crossing: the target
+			// was occupied when this chunk's halo was snapshotted,
+			// but the neighbour's particle may have moved on by the
+			// time the ChunkWorld's post-tick barrier runs — the
+			// crossing completes then, the same second chance an
+			// interior move gets when its target's occupant is
+			// updated first. Without it, a seam target that is
+			// occupied at snapshot time is a full tick of wall.
+			if (!(elements[parts[i].type].Properties & TYPE_ENERGY))
+				RecordSeamCrossing(i, parts[i].x, parts[i].y, nx + (parts[i].x - x), ny + (parts[i].y - y), false);
+		}
 		int rt = TYP(r);
 		if (rt == PT_WOOD)
 		{
@@ -1470,6 +1484,7 @@ int Simulation::try_move(int i, int x, int y, int nx, int ny)
 	int ri = ID(r); //ri is the particle number at r (pmap[ny][nx])
 	if (r && IsHalo(ri))
 	{
+		seamGhostSwapRefusals++; // [port v100.2.6] instrumentation
 		// [port] The swap below would move the target particle into
 		// this particle's cell — but the target is a halo ghost, a
 		// read-only copy of a particle the neighbouring chunk owns,
@@ -1480,6 +1495,13 @@ int Simulation::try_move(int i, int x, int y, int nx, int ny)
 		// code and are unaffected; the eat cases above (VOID, BHOL,
 		// ...) still consume the mover, with their writes to the
 		// ghost's fields landing on the copy and being dropped.
+		// [port v100.2.6] A swap crossing is recorded instead of
+		// dropping the move entirely: if the neighbour's real
+		// particle is still displaceable when the ChunkWorld's
+		// post-tick barrier runs, the two particles change places
+		// across the seam then.
+		if (!(elements[parts[i].type].Properties & TYPE_ENERGY))
+			RecordSeamCrossing(i, parts[i].x, parts[i].y, nx + (parts[i].x - x), ny + (parts[i].y - y), true);
 		return 0;
 	}
 	if (r)//the swap part, if we make it this far, swap
@@ -1551,12 +1573,31 @@ int Simulation::do_move(int i, int x, int y, float nxf, float nyf)
 	return result;
 }
 
+// [port v100.2.6] See the SeamCrossing comment in Simulation.h.
+void Simulation::RecordSeamCrossing(int i, float originX, float originY, float srcTargetX, float srcTargetY, bool swap)
+{
+	int tnx = int(srcTargetX + 0.5f), tny = int(srcTargetY + 0.5f);
+	int dx = (tnx >= XRES - CELL) ? 1 : (tnx < CELL ? -1 : 0);
+	int dy = (tny >= YRES - CELL) ? 1 : (tny < CELL ? -1 : 0);
+	if (!dx && !dy)
+		return;
+	seamCrossings.push_back({ i, dx, dy, originX, originY,
+		srcTargetX - dx * float(XRES - 2 * CELL), srcTargetY - dy * float(YRES - 2 * CELL),
+		parts[i].type, swap });
+	seamCrossingsRecorded++;
+}
+
 bool Simulation::move(int i, int x, int y, float nxf, float nyf)
 {
 	auto &sd = SimulationData::CRef();
 	auto &elements = sd.elements;
 	int nx = (int)(nxf+0.5f), ny = (int)(nyf+0.5f);
 	int t = parts[i].type;
+	// [port v100.2.6] The particle's pre-move float position. For a
+	// frame target try_move cannot have moved the particle (ghost
+	// targets never swap), so this is exact where the seam-crossing
+	// branch below uses it.
+	float originX = parts[i].x, originY = parts[i].y;
 	parts[i].x = nxf;
 	parts[i].y = nyf;
 	if (ny != y || nx != x)
@@ -1570,51 +1611,23 @@ bool Simulation::move(int i, int x, int y, float nxf, float nyf)
 		{
 			if (inChunkWorld)
 			{
-				// [port] Chunked world (v100.2.0): the particle is
-				// leaving this chunk, not the world. Clamp it to the
-				// last interior cell, register it there, and record a
-				// seam escape; the ChunkWorld moves it into the
-				// neighbouring chunk right after this tick.
-				int dx = (nx >= XRES - CELL) ? 1 : (nx < CELL ? -1 : 0);
-				int dy = (ny >= YRES - CELL) ? 1 : (ny < CELL ? -1 : 0);
-				float clampedX = std::clamp(parts[i].x, CELL - 0.49f, XRES - CELL - 0.51f);
-				float clampedY = std::clamp(parts[i].y, CELL - 0.49f, YRES - CELL - 0.51f);
-				nx = int(clampedX + 0.5f);
-				ny = int(clampedY + 0.5f);
-				// [port v100.2.3] If the last interior cell is already
-				// occupied by another particle, the move is blocked,
-				// exactly as if the seam were a wall: stay in the cell
-				// this move started from (its map entry was cleared
-				// above, so restore it) and record no escape. Before
-				// this check the clamp wrote the mover's map entry
-				// over the occupant's, orphaning the occupant (still
-				// in the particle list, but no longer registered in
-				// the map, so physics and later map writes corrupted
-				// the seam column from then on). Content pressed
-				// against a seam — a pile settling across it, a floor
-				// slab spanning it — lost or displaced particles in
-				// the seam's last interior column, which is the
-				// one-cell black bar the device kept showing at seams
-				// after v100.2.1 removed the 8-cell tiling band.
+				// [port v100.2.6] Chunked world: the particle is
+				// leaving this chunk, not the world. Record a seam
+				// crossing with the intended target and leave the
+				// particle in the cell this move started from (its
+				// map entry was cleared above, so restore it); the
+				// ChunkWorld resolves the crossing after every chunk
+				// has ticked. See the SeamCrossing comment in
+				// Simulation.h for why the v100.2.0–v100.2.5
+				// clamp-and-escape staging was replaced.
 				bool energy = (elements[t].Properties & TYPE_ENERGY) != 0;
-				unsigned occupant = energy ? photons[ny][nx] : pmap[ny][nx];
-				if (occupant && ID(occupant) != i)
-				{
-					parts[i].x = float(x);
-					parts[i].y = float(y);
-					if (energy)
-						photons[y][x] = PMAP(i, t);
-					else if (t)
-						pmap[y][x] = PMAP(i, t);
-					return true;
-				}
-				parts[i].x = clampedX;
-				parts[i].y = clampedY;
+				RecordSeamCrossing(i, originX, originY, nxf, nyf, false);
+				parts[i].x = originX;
+				parts[i].y = originY;
 				if (energy)
-					photons[ny][nx] = PMAP(i, t);
+					photons[y][x] = PMAP(i, t);
 				else if (t)
-					pmap[ny][nx] = PMAP(i, t);
-				seamEscapes.push_back({ i, dx, dy });
+					pmap[y][x] = PMAP(i, t);
 				return true;
 			}
 			kill_part(i);

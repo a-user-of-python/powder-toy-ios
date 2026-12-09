@@ -76,6 +76,18 @@ public:
 		// [port v100.2.5] Cumulative chunk-ticks skipped by the idle
 		// fast path (empty chunk, air at its fixed point).
 		uint64_t idleSkips = 0;
+		// [port v100.2.6] Seam-crossing outcomes at the post-tick
+		// barrier (cumulative): crossingsCompleted placed the
+		// particle in the neighbour, crossingsSwapped exchanged it
+		// with the target's occupant, crossingsRefused never
+		// resolved during the barrier (the particle stays and
+		// retries next tick), crossingsStale failed validation
+		// (the particle died, changed type or moved on after
+		// recording).
+		uint64_t crossingsCompleted = 0;
+		uint64_t crossingsSwapped = 0;
+		uint64_t crossingsRefused = 0;
+		uint64_t crossingsStale = 0;
 	};
 
 private:
@@ -138,7 +150,13 @@ private:
 	// until a handover, a tool write or the seam exchange gives it
 	// something to do (all of which change the scanned state).
 	bool ChunkIsIdleEligible(const Chunk &chunk) const;
-	void DrainEscapes(Simulation &src, int srcCx, int srcCy);
+	// [port v100.2.6] Resolve one chunk's recorded seam crossings
+	// against the neighbours' post-tick state (the barrier step of
+	// TickAll). Records that cannot resolve yet stay in the chunk's
+	// list for the barrier's next pass; the return value is how
+	// many crossings completed or swapped in this pass. See
+	// Simulation::SeamCrossing.
+	int ProcessCrossings(Simulation &src, int srcCx, int srcCy);
 	void SleepChunk(Chunk &chunk, int cx, int cy, bool force);
 	bool ChunkIsEmpty(const Chunk &chunk) const;
 	uint64_t ActivityChecksum(const Simulation &sim) const;

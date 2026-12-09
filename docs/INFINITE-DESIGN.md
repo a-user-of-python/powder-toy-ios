@@ -9,7 +9,7 @@ this file, in the open, rather than silently absorbed.
 The fixed 612×384 world is replaced by an unbounded grid of **chunks**.
 Each chunk is one classic screen: 612×384 cells (153×96 air cells), simulated
 by one upstream `Simulation` instance (unmodified except for the single
-`[port]` seam-escape branch in `Simulation::move()`, §5.1). A sparse hash
+`[port]` seam-crossing branch in `Simulation::move()`, §5.1). A sparse hash
 map keyed by chunk coordinates holds the chunks that exist. The player starts
 in the chunk at the origin — the classic screen, behaving as it always has —
 and can travel in any direction without limit. New chunks are created empty
@@ -125,16 +125,30 @@ post-tick scan to find. The shipped mechanism is therefore:
 - `Simulation::move()` carries a chunk-world branch (the port's one
   change inside the engine's movement code, marked `[port]`): when the
   owning sim belongs to the chunked world and a move would end in the
-  frame, the particle is **not** killed. It is clamped to the last
-  interior cell, registered there, and recorded as a *seam escape* with
-  its outward direction. Right after that chunk's tick, the world drains
-  the escapes: each escaped particle is **handed over** — removed here
-  and recreated in the neighbour chunk at the neighbour's first interior
-  cell (the cells where particles can live), with its full particle
-  state (type, temperature, velocity, life, ctype, tmp fields,
-  decoration colour) preserved and registered in the neighbour's pmap
-  (or photons map, for energy particles). Stickmen and fighters never
-  migrate; they stay clamped at the seam's interior edge.
+  frame, the particle is **not** killed. It stays in the cell the move
+  started from, and the move is recorded as a *seam crossing* with its
+  intended target translated into the neighbour's coordinates
+  (`Simulation::SeamCrossing`). Moves refused only because their
+  target holds a halo ghost (§12 item 10) are recorded too — as
+  blocked crossings, or as swap crossings when the mover could have
+  displaced the ghost's real particle. After every chunk has ticked,
+  the world resolves the crossings at a barrier
+  (`ChunkWorld::ProcessCrossings`), in deterministic (cy, cx) chunk
+  order and record order, in passes to a fixpoint: a record whose
+  particle is still the particle that recorded it (same slot, type
+  and origin cell) is placed at its intended target if that cell is
+  free in the neighbour's post-tick state; a swap crossing whose
+  target still holds a displaceable particle exchanges the two
+  particles across the seam; anything else leaves the particle where
+  it is, to retry next tick like a blocked interior move. The full
+  particle state (type, temperature, velocity, life, ctype, tmp
+  fields, decoration colour) is preserved, and the particle is
+  registered in the neighbour's pmap (or photons map, for energy
+  particles). Stickmen and fighters never migrate; they stay at the
+  seam's interior edge. (Through v100.2.5 the mechanism instead
+  clamped the mover into the last interior cell and drained a
+  post-tick *escape* queue; §12 item 13 records why that made seams
+  into walls for flowing powders and what replaced it.)
 - A slower path covers particles that find themselves in the frame by
   other means (element reactions, direct position writes): before each
   tick round, the world scans the whole frame band, and a frame particle
@@ -143,14 +157,19 @@ post-tick scan to find. The shipped mechanism is therefore:
   exactly as it would at the edge of the classic fixed world.
 - If the neighbour chunk is absent, it is allocated (matter has
   arrived); if it is sleeping, it is woken. If the neighbour is full
-  (235,008 particles) or the target cell is occupied, the particle stays
-  where it is and the refusal is counted (§7) — matter is never silently
-  deleted by a handover.
-- Known limit: the escape is recorded when a move *ends* in the frame.
-  A particle whose step is stopped short of the frame by an obstacle
+  (235,008 particles) or the target cell is occupied at the barrier,
+  the particle stays where it is and the refusal is counted (§7) —
+  matter is never silently deleted by a crossing.
+- Known limit: a crossing is recorded when a move ends in the frame
+  or is refused against a halo ghost. A particle whose step is
+  stopped short of the frame by an obstacle inside its own chunk
   behaves exactly as it would inside one chunk (it piles against the
-  obstacle, which may itself be frame-side content with the classic
-  frame lifetime). Crossings also resolve up to one tick late (§4).
+  obstacle). Crossings resolve after the tick in which they were
+  attempted — the same tick's end, against post-tick state — which
+  is inside the §4 "up to one tick late" bound; the one sampling
+  difference from a single grid is that the barrier sees the
+  target's end-of-tick state rather than the state at the mover's
+  own update moment (§12 item 13).
 
 ### 5.2 Heat
 
@@ -212,7 +231,7 @@ Nothing — that is the point. The classic `edgeMode` (void / wrap / solid)
 described what the border of the world did. In the chunked world there is
 no world border: the engine's frame handling (which is in fact
 edge-mode-independent — the frame kills in every mode) is intercepted by
-the §5.1 escape mechanism wherever a neighbour exists or can be
+the §5.1 crossing mechanism wherever a neighbour exists or can be
 allocated, and chunk simulations keep the default `EDGE_VOID` setting.
 `edgeMode` survives as a stored setting but has no effect in the chunked
 world; the one visible consequence is at a *sleeping* frontier: matter
@@ -342,7 +361,7 @@ plus the world code, run on a Linux CI job and locally) checks:
 3. a particle with velocity toward a seam crosses into the neighbour
    chunk, and total particle count across both chunks is conserved —
    checked both by calling the handover directly and through the full
-   tick path (the seam-escape mechanism of §5.1);
+   tick path (the seam-crossing mechanism of §5.1);
 4. heat crosses a seam: the conduction step moves the facing
    living-surface particles' temperatures toward their equilibrium
    (hot side cools, cold side warms, gap closes);
@@ -359,6 +378,14 @@ plus the world code, run on a Linux CI job and locally) checks:
    composited picture; and content created at the two world cells
    facing each other across a seam lands in the facing interior
    columns and is conserved while ticking.
+
+A second test mode (`chunk_tests flux`, run as its own CI step because
+it takes minutes) covers the flowing regime the list above cannot see
+(§12 item 13): a sustained sand pour across a vertical seam and a sand
+block spreading at a four-chunk corner, each paired with the identical
+scene in one standalone simulation as a seamless control, comparing
+cross-seam flux, crossing latency (raw and wait-only), per-column
+profiles and side totals, with exact conservation in both scenes.
 
 The iOS CI job remains the compile gate for the whole game, integration
 code included.
@@ -559,3 +586,92 @@ Recorded for port v100.2.5:
     mode, it is simply not ticked, rendered or saved until the
     user switches back (which also starts it fresh) or opens a
     `.ptw`, which switches and loads.
+
+Recorded for port v100.2.6 (eighth device test):
+
+13. **Seam crossings replace the clamp-and-escape transfer; the
+    §5.1 mechanism is rewritten.** On device, v100.2.5 still failed
+    the user's original scenario: sand spread at a four-chunk
+    corner piled against one seam as if against a wall — a solid,
+    straight-edged band on the seam line — and took about a second
+    (~60 ticks) to fall from one chunk into the next. The green
+    suite could not see it: its seam scenes were a static settling
+    pile (seam flux ≈ 0 by construction) and a low-density
+    expanding cloud (target cells at the seam almost always free),
+    so neither ran a sustained dense flux across a seam. New
+    flowing-regime tests (a one-sided sand pour across a vertical
+    seam, and the corner spread, each against the identical scene
+    in a standalone simulation) reproduced the failure exactly:
+    seam flux 0.09–0.12 grains/tick against the control's
+    0.26–0.34, half the grains that reached the seam never crossing
+    (control: a tenth), and a final profile with the west columns
+    full right up to the seam and the east columns starved.
+    v100.2.4 fails identically, so the cause is the
+    halo/handover design itself, not the v100.2.5 phase
+    restructure. Instrumented counts named the mechanism: in a
+    460-tick pour, the `Simulation::move()` frame branch refused
+    ~3,000 crossings at its *staging* step — a move ending in the
+    frame was clamped into the last interior cell and recorded as
+    an escape only if that cell was free, but for the diagonal
+    moves powders actually make, the staging cell is a cell the
+    grain never intended to enter (same column, target row), and
+    in a dense pile it is almost always occupied, so the intended
+    target was never even consulted; only ~150 escapes were
+    recorded. Most of the rest were refused against halo ghosts:
+    interior-equivalent per attempt, but a ghost freezes its cell
+    for the whole tick, so the occupant moving away later in the
+    same tick never frees the target, and there was no retry. The
+    post-tick drain itself was innocent (0 refusals on recorded
+    escapes): a grain crossed only on a tick where its diagonal
+    target was ghost-free AND the staging cell was free AND the
+    drain target was free — the conjunction is the ~1 s leak.
+    The fix removes the staging step and the drain. A move ending
+    in the frame now records a *seam crossing* carrying the
+    intended target (translated into neighbour coordinates) and
+    leaves the particle in its origin cell; a move refused against
+    a ghost records a blocked crossing, or a swap crossing when
+    the mover could have displaced the ghost's particle. After
+    every chunk has ticked, `ChunkWorld::ProcessCrossings`
+    resolves the records against the neighbours' live post-tick
+    state, in (cy, cx) chunk order and record order, in passes to
+    a fixpoint (bounded at 8): free target → placed; swap record
+    with a still-displaceable occupant → the two particles change
+    places across the seam (the cross-seam form of `try_move`'s
+    displacement swap); otherwise the particle stays and retries
+    next tick, like a blocked interior move. True write-through
+    during the tick was the alternative: it would need cross-chunk
+    writes inside the parallel phases, breaking the
+    thread-count-independent determinism §12 item 11 guarantees,
+    for a benefit the barrier already provides — a crossing
+    resolves at the end of the same tick it was attempted, against
+    a state no staler than an interior move's target ever gets.
+    The one honest remainder: the barrier samples the target's
+    end-of-tick state, where an interior move samples it at the
+    mover's own update moment, so a target that is freed and
+    refilled within one tick reads as occupied at a seam and free
+    at some interior moments. Measured after the fix (same tests,
+    same seeds): flux 0.39–0.44 vs the control's 0.25–0.30, median
+    crossing latency 2–3 ticks vs 2, grains never crossing
+    0.11–0.13 vs 0.12, the east side receiving *more* than the
+    control's share (L/R ≈ 305/145 vs ≈ 345/105), the corner
+    spread statistically identical to its control, and exact
+    conservation everywhere. The latency tail needs one honest
+    qualification: the raw clock (first reaching the seam-adjacent
+    column → being across) shows p95 21–33 in the world vs 5–6 in
+    the control, but decomposed, the gap is descent time along
+    the pile face — in the control a grain crosses the imaginary
+    line mid-face at whatever height it steps east, while at a
+    real seam the same face steps are crossings; counting only
+    ticks where the grain did not descend (waiting, not travel),
+    p95 is 4–7 vs the control's 3 and the median is 1 in both.
+    The flux tests gate on the wait-only p95 and print both.
+    Three older assertions counted `handovers` as proof that
+    particles cross seams; move-driven transfers are crossings
+    now (the counter keeps the pre-tick frame rescue only), so
+    those assertions count all transfer kinds — the behaviour
+    they verify is unchanged. The corner test's original
+    within-scene band-vs-interior check was also replaced: it
+    failed the seamless control identically (band 3.2 vs interior
+    19.9 — the band averages the seam columns unconditionally
+    while the interior mean only averages tall columns), so the
+    band is now compared against the control's band.

@@ -26,3 +26,9 @@ jobs:
         run: |
           ninja -C build-tests chunk_tests
           meson test -C build-tests --print-errorlogs
+      # [port v100.2.6] The flowing-regime seam tests (sustained sand
+      # flux across a vertical seam and at a four-chunk corner, each
+      # against a seamless standalone control) run in their own mode:
+      # they take minutes, beyond the meson test timeout budget.
+      - name: Run seam flux tests
+        run: ./build-tests/chunk_tests flux

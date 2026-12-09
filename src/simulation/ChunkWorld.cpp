@@ -349,14 +349,16 @@ void ChunkWorld::TickAll()
 	//   B  halo particles   (reads neighbours' post-BeforeSim maps;
 	//                        writes only its own frame and ghost slots)
 	//   C  UpdateParticles, halo removal, AfterSim (own sim only)
-	//   D  escape drain     (sequential, (cy, cx) order, as before)
+	//   D  crossing barrier (sequential, (cy, cx) order: the seam
+	//                        crossings recorded during C resolve
+	//                        against the neighbours' post-tick state)
 	// Every cross-chunk read happens in a phase where the source
 	// state is fully written. One deliberate change from the serial
 	// v100.2.4 order: the halo now snapshots every neighbour
 	// uniformly as of this round's BeforeSim, instead of mixing
 	// pre- and post-tick neighbour states by tick order — the
 	// documented one-tick staleness (design note section 12 item
-	// 10) now applies symmetrically. Escaped particles likewise
+	// 10) now applies symmetrically. Crossed particles likewise
 	// arrive after all chunks have ticked rather than mid-round;
 	// they were already specified as up to one tick late.
 	// Chunks passing ChunkIsIdleEligible sit out A1–D entirely.
@@ -410,13 +412,34 @@ void ChunkWorld::TickAll()
 		RemoveHalo(*w.chunk);
 		w.chunk->sim->AfterSim();
 	});
-	// Particles whose moves ended at a chunk's frame were recorded
-	// as seam escapes by Simulation::move(); hand them over now, in
-	// the deterministic (cy, cx) order the map iteration gave.
+	// Seam crossings recorded during the tick resolve now that
+	// every chunk has ticked, in the deterministic (cy, cx) order
+	// the map iteration gave. The barrier runs in passes to a
+	// fixpoint (bounded): a crossing whose target is occupied by a
+	// particle that itself crosses away in an earlier pass gets
+	// its second chance in the next pass — the cross-seam analogue
+	// of the chain effect interior moves get from update order.
+	// Records still unresolved after the last pass are counted as
+	// refused and dropped; their particles retry with fresh move
+	// attempts next tick.
+	for (int pass = 0; pass < 8; pass++)
+	{
+		int progress = 0;
+		for (auto &w : work)
+		{
+			if (!w.idle)
+				progress += ProcessCrossings(*w.chunk->sim, w.cx, w.cy);
+		}
+		if (!progress)
+			break;
+	}
 	for (auto &w : work)
 	{
-		if (!w.idle)
-			DrainEscapes(*w.chunk->sim, w.cx, w.cy);
+		if (!w.idle && !w.chunk->sim->seamCrossings.empty())
+		{
+			diag.crossingsRefused += w.chunk->sim->seamCrossings.size();
+			w.chunk->sim->seamCrossings.clear();
+		}
 	}
 	DoAirAndHeatExchange();
 
@@ -852,48 +875,147 @@ bool ChunkWorld::HandOverOne(Simulation &src, int id, bool photon, int dstCx, in
 	return true;
 }
 
-void ChunkWorld::DrainEscapes(Simulation &src, int srcCx, int srcCy)
+// [port v100.2.6] The crossing barrier. During phase C each chunk
+// recorded the cross-seam moves its particles attempted
+// (Simulation::SeamCrossing): moves whose intended target lies in
+// a neighbouring chunk, including moves refused at snapshot time
+// because the target held a halo ghost. The records resolve here,
+// sequentially in (cy, cx) chunk order and record order within a
+// chunk — the same order for any thread count — against the
+// neighbours' live post-tick state:
+//
+//   * The record is validated first: the particle must still be
+//     the same particle (same slot, same type, still registered
+//     in its origin cell). A particle that died, changed type or
+//     moved on after recording drops its records (crossingsStale).
+//   * Target free -> the particle is placed at its intended
+//     position in the neighbour (crossingsCompleted).
+//   * Target occupied, swap record, and the destination's own
+//     eval_move still allows the mover to displace the occupant
+//     -> the two particles change places (crossingsSwapped): the
+//     cross-seam form of try_move's displacement swap.
+//   * Otherwise the record stays queued for the barrier's next
+//     pass (TickAll); if it never resolves, the particle stays in
+//     its origin cell and retries next tick, like a blocked
+//     interior move (crossingsRefused).
+//
+// The particle never leaves its origin cell before this point, so
+// a refused or stale crossing costs it nothing — unlike the
+// v100.2.0–v100.2.5 escape drain, where the mover was first staged
+// into the seam column (only if that cell happened to be free) and
+// the escape was discarded when the drain target was occupied.
+// Transfers use HandOverOne's kill/alloc bookkeeping, so the
+// particle count is conserved exactly: every kill below is paired
+// with a placement, and a placement that cannot happen leaves the
+// particle where it was.
+int ChunkWorld::ProcessCrossings(Simulation &src, int srcCx, int srcCy)
 {
-	if (src.seamEscapes.empty())
-		return;
-	auto escapes = std::move(src.seamEscapes);
-	src.seamEscapes.clear();
-	for (auto &e : escapes)
+	if (src.seamCrossings.empty())
+		return 0;
+	auto records = std::move(src.seamCrossings);
+	src.seamCrossings.clear();
+	std::vector<Simulation::SeamCrossing> retry;
+	int progress = 0;
+	auto &sd = SimulationData::CRef();
+	for (auto &rec : records)
 	{
-		if (e.id < 0 || e.id >= NPART)
+		if (rec.id < 0 || rec.id >= NPART)
 			continue;
-		const auto &p = src.parts[e.id];
-		if (!p.type)
-			continue; // died later in the same tick
-		// Stickmen and fighters never migrate (design note section 6);
-		// they stay clamped at the seam's interior edge.
+		const auto &p = src.parts[rec.id];
+		if (!p.type || p.type != rec.type)
+		{
+			diag.crossingsStale++;
+			continue;
+		}
+		// Stickmen and fighters never migrate (design note section 6).
 		if (p.type == PT_STKM || p.type == PT_FIGH || p.type == PT_STKM2)
 			continue;
 		int cellX = int(p.x + 0.5f), cellY = int(p.y + 0.5f);
-		// The particle must still be at the recorded edge; a reaction
-		// may have moved it elsewhere after its escape was recorded.
-		if (e.dx == 1 && cellX < XRES - CELL - 2)
+		bool energy = (sd.elements[p.type].Properties & TYPE_ENERGY) != 0;
+		unsigned reg = energy ? src.photons[cellY][cellX] : src.pmap[cellY][cellX];
+		if (cellX != int(rec.originX + 0.5f) || cellY != int(rec.originY + 0.5f) || !reg || ID(reg) != rec.id)
+		{
+			diag.crossingsStale++;
 			continue;
-		if (e.dx == -1 && cellX > CELL + 1)
+		}
+		int dstCx = srcCx + rec.dx, dstCy = srcCy + rec.dy;
+		auto *dst = WriteSim(dstCx, dstCy);
+		// The intended target, clamped into the destination's
+		// interior (a fast particle can aim past the far edge; it
+		// lands at the edge and crosses again next tick).
+		float txf = std::clamp(rec.targetX, CELL - 0.49f, XRES - CELL - 0.51f);
+		float tyf = std::clamp(rec.targetY, CELL - 0.49f, YRES - CELL - 0.51f);
+		int tx = int(txf + 0.5f), ty = int(tyf + 0.5f);
+		unsigned occupied = energy ? dst->photons[ty][tx] : dst->pmap[ty][tx];
+		if (!occupied)
+		{
+			int ni = dst->parts.Alloc();
+			if (ni < 0)
+			{
+				retry.push_back(rec);
+				continue;
+			}
+			dst->parts[ni] = p;
+			dst->parts[ni].x = txf;
+			dst->parts[ni].y = tyf;
+			if (energy)
+				dst->photons[ty][tx] = PMAP(ni, p.type);
+			else
+				dst->pmap[ty][tx] = PMAP(ni, p.type);
+			dst->NUM_PARTS += 1;
+			dst->elementCount[p.type] += 1; // kill_part below decrements the source's
+			src.kill_part(rec.id);
+			diag.crossingsCompleted++;
+			progress++;
+			auto dit = chunks.find(Key(dstCx, dstCy));
+			if (dit != chunks.end())
+				dit->second.lastActiveTick = tickCount;
 			continue;
-		if (e.dy == 1 && cellY < YRES - CELL - 2)
+		}
+		if (!rec.swap || energy)
+		{
+			retry.push_back(rec);
 			continue;
-		if (e.dy == -1 && cellY > CELL + 1)
+		}
+		// Displacement swap across the seam, re-validated against
+		// the destination's live state: the occupant must still be
+		// a particle the mover may displace.
+		int qi = ID(occupied);
+		const auto &q = dst->parts[qi];
+		if (!q.type || dst->eval_move(p.type, tx, ty, nullptr) != 1)
+		{
+			retry.push_back(rec);
 			continue;
-		// The particle sits clamped at this chunk's last interior cell;
-		// it re-enters at the neighbour's first interior cell, keeping
-		// its sub-cell offset (a pure translation by the cell delta).
-		float lx = p.x, ly = p.y;
-		if (e.dx == 1)
-			lx = p.x - float(XRES - 2 * CELL - 1);
-		else if (e.dx == -1)
-			lx = p.x + float(XRES - 2 * CELL - 1);
-		if (e.dy == 1)
-			ly = p.y - float(YRES - 2 * CELL - 1);
-		else if (e.dy == -1)
-			ly = p.y + float(YRES - 2 * CELL - 1);
-		HandOverOne(src, e.id, false, srcCx + e.dx, srcCy + e.dy, lx, ly);
+		}
+		Particle moverCopy = p;
+		Particle occupantCopy = q;
+		int moverType = p.type, occupantType = q.type;
+		src.kill_part(rec.id);
+		dst->kill_part(qi);
+		// Each kill freed a slot in its own sim, so both placements
+		// below always find room.
+		int ni = dst->parts.Alloc();
+		dst->parts[ni] = moverCopy;
+		dst->parts[ni].x = txf;
+		dst->parts[ni].y = tyf;
+		dst->pmap[ty][tx] = PMAP(ni, moverType);
+		dst->NUM_PARTS += 1;
+		dst->elementCount[moverType] += 1;
+		int oi = src.parts.Alloc();
+		src.parts[oi] = occupantCopy;
+		src.parts[oi].x = rec.originX;
+		src.parts[oi].y = rec.originY;
+		src.pmap[cellY][cellX] = PMAP(oi, occupantType);
+		src.NUM_PARTS += 1;
+		src.elementCount[occupantType] += 1;
+		diag.crossingsSwapped++;
+		progress++;
+		auto dit = chunks.find(Key(dstCx, dstCy));
+		if (dit != chunks.end())
+			dit->second.lastActiveTick = tickCount;
 	}
+	src.seamCrossings = std::move(retry);
+	return progress;
 }
 
 void ChunkWorld::HandoversFrom(Simulation &src, int srcCx, int srcCy)

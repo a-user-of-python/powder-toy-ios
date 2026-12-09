@@ -161,18 +161,49 @@ public:
 	// [port] Chunked world support (v100.2.0, docs/INFINITE-DESIGN.md):
 	// when inChunkWorld is set, Simulation::move() does not kill a
 	// particle whose move ends in the outer CELL frame (the classic
-	// behaviour); it clamps the particle to the last interior cell and
-	// records a SeamEscape instead, which the owning ChunkWorld drains
-	// into the neighbouring chunk right after this sim's tick. Inert
-	// (and the classic behaviour fully preserved) when false.
+	// behaviour); it records a SeamCrossing instead, which the
+	// owning ChunkWorld resolves into the neighbouring chunk after
+	// every chunk has ticked. Inert (and the classic behaviour
+	// fully preserved) when false.
 	bool inChunkWorld = false;
-	struct SeamEscape
+	// [port v100.2.6] Seam crossings. When a particle's move ends in
+	// the frame — its intended target is the neighbouring chunk's
+	// interior — or a move is refused only because its target holds
+	// a halo ghost, the attempt is recorded here with the INTENDED
+	// target (translated into neighbour-local coordinates) and the
+	// particle stays in its origin cell for the rest of the tick.
+	// The owning ChunkWorld resolves the records after every chunk
+	// has ticked (the barrier), against the neighbours' post-tick
+	// state: free target -> the particle is placed there; a swap
+	// record whose target still holds a displaceable particle ->
+	// the two particles change places across the seam; otherwise
+	// the particle simply stays and retries next tick, like a
+	// blocked interior move. v100.2.0–v100.2.5 instead clamped the
+	// mover into the last interior cell and queued a post-tick
+	// "escape" transfer: the staging cell's occupancy gated every
+	// diagonal crossing (measured: ~3,000 staging refusals vs ~150
+	// recorded escapes in a 460-tick sand pour), which made seams
+	// into walls for flowing powders — see docs/INFINITE-DESIGN.md
+	// section 12 item 13.
+	struct SeamCrossing
 	{
 		int id;
 		int dx;
 		int dy;
+		float originX; // this sim's local float position at recording time
+		float originY;
+		float targetX; // intended float position, neighbour-local
+		float targetY;
+		int type;
+		bool swap; // the target held a ghost the mover may displace
 	};
-	std::vector<SeamEscape> seamEscapes;
+	std::vector<SeamCrossing> seamCrossings;
+	// Record a seam crossing for particle i. (originX, originY) is
+	// the particle's current float position; (srcTargetX,
+	// srcTargetY) is the intended float target in THIS sim's local
+	// coordinates (inside or beyond the frame). The neighbour
+	// direction and the neighbour-local target are derived here.
+	void RecordSeamCrossing(int i, float originX, float originY, float srcTargetX, float srcTargetY, bool swap);
 	// [port] Seam halo (v100.2.4, docs/INFINITE-DESIGN.md section 12):
 	// while this chunk ticks, the ChunkWorld installs read-only
 	// copies of the neighbouring chunks' edge particles ("ghosts")
@@ -189,6 +220,13 @@ public:
 	// displacement swap) drop the modification instead.
 	int haloBase = NPART;
 	bool IsHalo(int id) const { return id >= haloBase; }
+	// [port v100.2.6] Seam-crossing instrumentation: cumulative
+	// counters for the seam paths, written by the engine, read only
+	// by diagnostics/tests (never by the physics). They exist so a
+	// seam stall can be attributed to a mechanism with numbers.
+	uint64_t seamCrossingsRecorded = 0;    // RecordSeamCrossing calls
+	uint64_t seamGhostBlocks = 0;          // try_move: move refused because the target cell holds a halo ghost (a blocked crossing is recorded)
+	uint64_t seamGhostSwapRefusals = 0;    // try_move: displacement swap refused against a halo ghost (a swap crossing is recorded)
 	int gravityMode = GRAV_VERTICAL;
 	float customGravityX = 0;
 	float customGravityY = 0;

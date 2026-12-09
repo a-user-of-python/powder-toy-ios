@@ -462,3 +462,55 @@ Recorded for port v100.2.3 (sixth device test):
    pixel-identical to the chunks' own renders, the seam columns
    black-free under a full fill and under the view zoom sampler,
    the floor/pour invariants above, and four-direction seam flow.
+
+Recorded for port v100.2.4 (seventh device test):
+
+10. **Each chunk now ticks against a halo of its neighbours, not
+   against empty space.** Through v100.2.3 the handover machinery
+   (§5.1) moved particles between chunks only *after* a tick, so
+   during the tick a chunk's frame read as void: particles at a
+   seam piled, spread, fell, displaced and reacted as if the seam
+   were a soft wall, and the air update damped toward its edge
+   values at blocks that are living interior blocks under the
+   interior tiling (block 1 and the last interior block), putting a
+   pressure sink at every seam. On device, an expanding cloud at a
+   4-chunk corner grew a vivid cross. The §5 exchanges are
+   unchanged, but `ChunkWorld::TickAll` now wraps each chunk's
+   tick: before `BeforeSim`, the frame's air/heat block values are
+   copied from the world-adjacent blocks of the neighbouring
+   chunks (and the air update's edge damping is skipped for world
+   chunks — its blocks are interior now); after `BeforeSim` —
+   whose particle-map rebuild would erase them — ghost copies of
+   the neighbours' facing interior particle band are installed in
+   the frame cells, in particle slots the allocator cannot hand
+   out (`Simulation::haloBase`, `Parts::allocCeiling`); after the
+   tick both are removed again, so nothing outside the tick —
+   rendering, tools, saves, snapshots — ever sees a ghost.
+   Ghosts are read-only in effect: `[port]` guards in the engine
+   drop modifications aimed at them (kills and type changes are
+   local no-ops, sparks never replace them), displacement swaps
+   against them are refused as against an immovable particle, and
+   heat conduction reads them while their own temperature writes
+   are dropped with the copy. Moves ending in the frame still
+   transfer ownership through the §5.1 escape/handover path,
+   unchanged. The pairwise air relaxation and facing-cell heat
+   conduction of §5.2/§5.3 are kept: with the halo they relax
+   values the tick has already seen, and their equilibrium — the
+   state both sides agree on — is a fixed point of the combined
+   update, so nothing is double-counted. Honest remainders: a
+   ghost is a snapshot, and chunks tick in a fixed order, so a
+   neighbour that ticks later in the round is seen as of its last
+   tick and one that ticked earlier as of this tick — cross-seam
+   effects can still resolve up to one tick late; a displacement
+   that would swap two particles across the seam is refused (the
+   mover waits, then hands over through §5.1 instead); Newtonian
+   gravity remains per-chunk (§5.4); a sleeping or absent
+   neighbour still leaves its part of the frame empty. The suite
+   gains three tests: a pile-surface test (the seam columns of a
+   pile settling across a seam sat 5½ cells below the interior
+   surface before, within a cell after), a cloud-continuity test
+   in the device scenario (the seam band's population against a
+   seamless control run), and a busy-world conservation test (the
+   empty-frame build lost particles at seams in this scenario;
+   the halo build conserves exactly over 300 ticks and its TPTW
+   round-trip is exact).

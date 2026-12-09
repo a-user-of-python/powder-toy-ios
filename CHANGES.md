@@ -604,3 +604,113 @@ Supporting change, so this class of bug is testable headlessly:
     included), and sampling the composite through the game view's
     non-integer zoom sampler (zoom 1.5) shows no fully-black column
     or row.
+
+## Port v100.2.4 — seams the simulation itself cannot see (seventh device test)
+
+The device verdict on v100.2.3, with a screen recording: the black
+bar is gone, but "continuity still sucks — you can tell the
+difference between areas very vividly." In the recording, a powder
+cloud (ANAR) expanding across a four-chunk corner develops a clear
+cross: density and behaviour differ per quadrant, with the seam
+lines standing out against the rest of the cloud. The cause was
+not the handover machinery and not the compositing — it was what
+each chunk could see *while* it simulated:
+
+- Everything cross-chunk (particle handover, heat conduction, air
+  relaxation) happened **between** ticks. During a tick, a chunk's
+  outer 4-cell frame read as empty space, so particles at a seam
+  piled, spread, fell, displaced and reacted as if the seam were a
+  soft wall/void — a pile settling across a seam grew a groove
+  along it, and cloud material accumulated on the seam lines
+  instead of spreading through them. Decisions made blind cannot
+  be repaired by handing particles over afterwards.
+- The air update made it worse: it damps pressure/velocity toward
+  the frame values at blocks 0, 1, XCELLS−2 and XCELLS−1 on every
+  tick. Under the interior tiling, blocks 1 and XCELLS−2 are
+  *living interior* blocks, so every seam also carried a pressure
+  sink, and the ambient-heat update forced the same blocks to
+  ambient — the four quadrants of a cloud genuinely were breathing
+  different air.
+
+**Fix — a per-tick halo (ghost cells), the classic remedy.**
+`ChunkWorld::TickAll` now wraps each chunk's tick
+(`src/simulation/ChunkWorld.cpp`, design note §12 item 10):
+
+- Before the tick, the frame's air/heat block values (pv, vx, vy,
+  hv and the force fields) are copied from the world-adjacent
+  blocks of the neighbouring chunks, and ghost copies of the
+  neighbours' facing interior particle band are installed in the
+  frame cells — full particle state, so every property the engine
+  consults (type, temperature, life, ctype) reads true values.
+  Fields go in before `BeforeSim` (its air update consumes them);
+  particles right after it (its map rebuild would erase their
+  registrations, since it rebuilds from the real particles alone).
+- Ghosts live at the top of the particle array, in slots the
+  allocator cannot hand out while a halo is installed
+  (`Simulation::haloBase`, `Parts::allocCeiling`). They are never
+  iterated, never counted, never saved, and are removed again
+  before the chunk's tick ends — rendering, tools, saves and
+  snapshots never see one.
+- Modification rule (the copies are refreshed from their owner
+  next tick anyway): writes aimed at a ghost are dropped by
+  `[port]` guards in the engine — killing or changing a ghost's
+  type is a local no-op, a spark never replaces one, and a
+  displacement swap against a ghost is refused, as if it were
+  immovable. Heat conduction is the one deliberate exception: it
+  *reads* ghosts, so heat flows across the seam during the tick;
+  the ghost's own temperature write is dropped with the copy.
+- Moves ending in the frame still transfer ownership through the
+  existing escape/handover path, unchanged; a move into a
+  ghost-occupied frame cell is refused by the same occupancy logic
+  that covers interior cells. The pairwise seam air relaxation
+  and facing-cell heat conduction are kept — with the halo they
+  relax values the tick already saw, and their equilibrium (both
+  sides equal) is a fixed point of the combined update, so nothing
+  is double-counted.
+- The air update's edge damping and ambient forcing are skipped
+  for chunks in the world (`Air::update_air`/`update_airh`, one
+  `[port]` condition each): those blocks are interior now, and
+  the halo supplies their boundary values instead.
+- Cost is O(perimeter) per chunk per tick, allocation-free in the
+  tick loop (one reused slot list); the 16-resident-chunk budget
+  and memory story are unchanged. Absent or sleeping neighbours
+  leave their part of the frame empty, exactly as before.
+
+What remains approximate, stated plainly: a ghost is a snapshot
+taken when the chunk ticks, and chunks tick in a fixed order, so a
+neighbour that ticks later in the round is seen as of its last
+tick — cross-seam effects can still resolve up to one tick late.
+A displacement that would swap two particles across the seam is
+refused; the mover waits, then crosses by handover instead.
+Newtonian gravity is still per-chunk, and air is still per-chunk
+plus the pairwise relaxation.
+
+Tests (`tests/chunk_tests.cpp`; full suite on the shipping commit:
+204,842 checks, 0 failures — and the new tests were verified to
+fail on the v100.2.3 code):
+
+- *Pile surface:* the v100.2.3 pour scenario, measured as a
+  surface: before the fix the seam columns sat 5½ cells below the
+  interior surface (a groove at the seam); with the halo the seam
+  mean is within a cell of the interior mean and no seam column
+  dips.
+- *Cloud continuity:* the device scenario — an ANAR disc at a
+  four-chunk corner, measured at ticks 120 and 150 by the
+  seam-band population of rings around the cloud's centroid
+  against a seamless single-chunk control. Empty-frame build:
+  corner −0.085/−0.091 vs control −0.022/−0.018 (material piled
+  onto the cross). Halo build: corner −0.002/−0.010 vs control
+  −0.022/−0.008 — the seam band is statistically indistinguishable
+  from the control's.
+- *Halo conservation:* a busy 2×2 world (water pool and sand
+  piles across the seams, a spanning floor, loose dust) ticked
+  300 times. The empty-frame build lost particles at seams in
+  this scenario (count mismatches at four of six checkpoints);
+  the halo build conserves the count exactly at every checkpoint,
+  both directions of the particle↔map consistency hold in every
+  chunk, genuine handovers still occur, and a TPTW save/load
+  round-trip afterwards is exact — ghosts never leak into saves.
+- *Support pocket:* a grain resting in a notch whose supports are
+  split across the seam stays put in both orientations (this
+  geometry is also held by the v100.2.3 clamp refusal; the test
+  pins the behaviour).

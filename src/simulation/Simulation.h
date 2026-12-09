@@ -43,6 +43,12 @@ public:
 	std::array<Particle, NPART> data;
 	// initialized in clear_sim
 	int active;
+	// [port] Seam halo (v100.2.4, docs/INFINITE-DESIGN.md section 12):
+	// while the owning Simulation's halo is installed, Alloc never
+	// hands out a slot at or above this ceiling — the slots above it
+	// hold the halo's read-only ghost copies. NPART (the default, and
+	// the value Reset restores) means no halo and upstream behaviour.
+	int allocCeiling = NPART;
 
 	operator const Particle *() const
 	{
@@ -167,6 +173,22 @@ public:
 		int dy;
 	};
 	std::vector<SeamEscape> seamEscapes;
+	// [port] Seam halo (v100.2.4, docs/INFINITE-DESIGN.md section 12):
+	// while this chunk ticks, the ChunkWorld installs read-only
+	// copies of the neighbouring chunks' edge particles ("ghosts")
+	// in this sim's frame cells, in particle slots [haloBase, NPART),
+	// so movement, displacement checks, reactions and heat conduction
+	// at the seam see the real world instead of an empty frame.
+	// haloBase == NPART means no halo is installed. Ghosts are never
+	// iterated (UpdateParticles stops at parts.active, and
+	// Parts::Alloc is capped at haloBase while they exist), never
+	// counted in NUM_PARTS/elementCount, never saved; the ChunkWorld
+	// removes them again right after the tick. Engine paths that
+	// would modify a ghost (kill_part, part_change_type, the
+	// create_part replacement and spark paths, the try_move
+	// displacement swap) drop the modification instead.
+	int haloBase = NPART;
+	bool IsHalo(int id) const { return id >= haloBase; }
 	int gravityMode = GRAV_VERTICAL;
 	float customGravityX = 0;
 	float customGravityY = 0;

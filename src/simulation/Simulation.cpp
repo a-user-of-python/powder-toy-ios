@@ -1011,6 +1011,7 @@ void Parts::Reset()
 	memset(data.data(), 0, sizeof(Particle)*NPART);
 	active = 0;
 	pfree = -1;
+	allocCeiling = NPART; // [port] no halo in a fresh Parts (see Simulation.h)
 }
 
 void Simulation::clear_sim(void)
@@ -1467,6 +1468,20 @@ int Simulation::try_move(int i, int x, int y, int nx, int ny)
 		return 0;
 
 	int ri = ID(r); //ri is the particle number at r (pmap[ny][nx])
+	if (r && IsHalo(ri))
+	{
+		// [port] The swap below would move the target particle into
+		// this particle's cell — but the target is a halo ghost, a
+		// read-only copy of a particle the neighbouring chunk owns,
+		// so the displacement is refused and the move fails, exactly
+		// as if the ghost were an immovable particle of its type.
+		// The neighbour's real particle is never touched by this
+		// sim. Pass-through moves (eval_move == 2) never reach this
+		// code and are unaffected; the eat cases above (VOID, BHOL,
+		// ...) still consume the mover, with their writes to the
+		// ghost's fields landing on the copy and being dropped.
+		return 0;
+	}
 	if (r)//the swap part, if we make it this far, swap
 	{
 		if (parts[i].type==PT_NEUT) {
@@ -1804,7 +1819,28 @@ void Simulation::kill_part(int i)//kills particle number i
 {
 	if (i < 0 || i >= NPART)
 		return;
-	
+
+	if (IsHalo(i))
+	{
+		// [port] "Killing" a halo ghost retires only the local copy:
+		// clear its map registration and empty the slot. The real
+		// particle keeps living in its own chunk; the counts and the
+		// free list are not touched (the ghost was never counted or
+		// allocated), and the ChunkWorld rebuilds the halo from the
+		// neighbours next tick regardless. See Simulation.h.
+		int hx = (int)(parts[i].x + 0.5f);
+		int hy = (int)(parts[i].y + 0.5f);
+		if (hx >= 0 && hy >= 0 && hx < XRES && hy < YRES)
+		{
+			if (pmap[hy][hx] && ID(pmap[hy][hx]) == i)
+				pmap[hy][hx] = 0;
+			else if (photons[hy][hx] && ID(photons[hy][hx]) == i)
+				photons[hy][hx] = 0;
+		}
+		parts[i].type = PT_NONE;
+		return;
+	}
+
 	int x = (int)(parts[i].x + 0.5f);
 	int y = (int)(parts[i].y + 0.5f);
 
@@ -1845,6 +1881,12 @@ void Parts::Free(int i)
 // Returns true if the particle was killed
 bool Simulation::part_change_type(int i, int x, int y, int t)
 {
+	// [port] A type change aimed at a halo ghost is dropped: the
+	// ghost is a read-only copy of a neighbour's particle (see
+	// IsHalo in Simulation.h). Returning false reports "not killed,
+	// no change", which callers already handle.
+	if (IsHalo(i))
+		return false;
 	if (x<0 || y<0 || x>=XRES || y>=YRES || i>=NPART || t<0 || t>=PT_NUM || !parts[i].type)
 		return false;
 
@@ -1901,6 +1943,8 @@ int Simulation::create_part(int p, int x, int y, int t, int v)
 	{
 		int type = TYP(pmap[y][x]);
 		int index = ID(pmap[y][x]);
+		if (IsHalo(index))
+			return -1; // [port] a halo ghost cannot be sparked; it is a read-only copy (see Simulation.h)
 		if(type == PT_WIRE)
 		{
 			parts[index].ctype = PT_DUST;
@@ -1967,6 +2011,11 @@ int Simulation::create_part(int p, int x, int y, int t, int v)
 	}
 	else
 	{
+		// [port] Replacing a halo ghost would install a real particle
+		// in a ghost slot; refuse — the modification is dropped (see
+		// Simulation.h).
+		if (IsHalo(p))
+			return -1;
 		int oldX = (int)(parts[p].x + 0.5f);
 		int oldY = (int)(parts[p].y + 0.5f);
 
@@ -2052,7 +2101,7 @@ int Parts::Alloc()
 		pfree = data[i].life;
 		return i;
 	}
-	if (active < NPART)
+	if (active < allocCeiling) // [port] allocCeiling is NPART unless a seam halo is installed (see Simulation.h)
 	{
 		auto i = active;
 		active += 1;

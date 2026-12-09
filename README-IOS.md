@@ -111,7 +111,14 @@ pressing out of a chunk used to be clamped onto the seam's edge
 cell even when another particle already held it, corrupting that
 column — the clamp now treats an occupied edge cell as a wall, and
 a headless test suite proves the composed picture pixel-exact and
-the seam columns intact under a settling pile. There are honest
+the seam columns intact under a settling pile. Port v100.2.4 made the
+seams invisible to the simulation itself, not just to the eye: each
+chunk now simulates against live copies of its neighbours' edge cells
+— particles, air pressure and heat — so a pile, a liquid or a cloud
+behaves the same at a border as in the middle of a screen. Before,
+a chunk's edge read as empty space while it simulated, so content at
+the seams piled, spread and drifted differently, which showed up as
+a cross pattern where a cloud crossed a four-chunk corner. There are honest
 limits, surfaced rather than hidden: at most 16 chunks are awake at
 once (the ones around you), a sleeping chunk is frozen exactly as you
 left it, effects that cross a border resolve up to one tick later than

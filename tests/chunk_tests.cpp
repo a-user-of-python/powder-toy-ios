@@ -606,6 +606,431 @@ static void TestCompositeSeam()
 	}
 }
 
+// [port v100.2.4] Reverse map consistency: every particle/photon map
+// entry must resolve to a live particle of the entry's type standing
+// at that very cell. Between ticks the map and the particle list are
+// exact mirrors; a leaked halo ghost would break this (its slot is
+// emptied at halo removal, so a surviving registration points at a
+// dead slot, and a registration moved out of the frame would point
+// at a particle standing somewhere else).
+static int MapReverseViolations(Simulation *sim)
+{
+	int bad = 0;
+	for (int y = 0; y < YRES; y++)
+		for (int x = 0; x < XRES; x++)
+		{
+			for (int m = 0; m < 2; m++)
+			{
+				unsigned entry = m ? sim->photons[y][x] : sim->pmap[y][x];
+				if (!entry)
+					continue;
+				int id = ID(entry);
+				if (id < 0 || id >= NPART)
+				{
+					bad++;
+					continue;
+				}
+				auto &p = sim->parts.data[id];
+				if (!p.type || p.type != TYP(entry) || int(p.x + 0.5f) != x || int(p.y + 0.5f) != y)
+					bad++;
+			}
+		}
+	return bad;
+}
+
+// [port v100.2.4] Cross-seam support, the pocket case: a sand grain
+// resting in a notch whose three support cells are split across the
+// seam — two in its own chunk, the diagonal one in the neighbour.
+// The grain must stay in the pocket indefinitely. (This geometry is
+// also held by the v100.2.3 clamp refusal — the clamp target of the
+// grain's diagonal step is its own floor cell — so the test pins
+// the behaviour rather than discriminating the halo; the pile
+// surface and cloud tests below are the discriminators.) Both
+// orientations are checked.
+static void TestHaloSupportPocket()
+{
+	// (floor cells at world y, grain at world (gx, y - 1)); the floor
+	// run always covers gx-1, gx and gx+1 at the floor row.
+	struct Case { int floorFrom, floorTo, grainX; int homeCx; };
+	const Case cases[] = {
+		{ ChunkWorld::ChunkW - 3, ChunkWorld::ChunkW, ChunkWorld::ChunkW - 1, 0 }, // grain in the west chunk, diagonal support in the east
+		{ ChunkWorld::ChunkW - 1, ChunkWorld::ChunkW + 2, ChunkWorld::ChunkW, 1 }, // mirror image
+	};
+	for (auto &c : cases)
+	{
+		ChunkWorld world;
+		world.Reset();
+		const int floorY = 300;
+		for (int wx = c.floorFrom; wx <= c.floorTo; wx++)
+		{
+			auto local = ChunkWorld::LocalOf(wx, floorY);
+			auto [cx, cy] = ChunkWorld::ChunkOf(wx, floorY);
+			CHECK(world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_METL) >= 0, "create pocket floor");
+		}
+		{
+			auto local = ChunkWorld::LocalOf(c.grainX, floorY - 1);
+			auto [cx, cy] = ChunkWorld::ChunkOf(c.grainX, floorY - 1);
+			CHECK(world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_SAND) >= 0, "create pocket grain");
+		}
+		world.SetActiveBox({ 0, 0 });
+		int before = TotalParticles(world);
+		for (int t = 0; t < 90; t++)
+			world.TickAll();
+		CHECK(TotalParticles(world) == before, "pocket scenario conserves particles");
+		auto *home = world.ResidentSim(c.homeCx, 0);
+		CHECK(home && CountType(home, PT_SAND) == 1, "grain stayed in its home chunk (cross-seam support held)");
+		if (home)
+		{
+			for (int i = 0; i < home->parts.active; i++)
+			{
+				auto &p = home->parts.data[i];
+				if (p.type != PT_SAND)
+					continue;
+				auto w = ChunkWorld::WorldOf(c.homeCx, 0, int(p.x + 0.5f), int(p.y + 0.5f));
+				CHECK(w.X == c.grainX && w.Y == floorY - 1, "grain never left the pocket cell");
+			}
+		}
+	}
+}
+
+// [port v100.2.4] A wide pile settling across a vertical seam must
+// not grow a groove at the seam: the mean pile surface over the
+// seam columns stays within a cell of the interior columns' mean,
+// and no single seam column dips far below it. (Layout mirrors the
+// v100.2.3 clamp test so the two can be compared directly.)
+static void TestHaloPileSurface()
+{
+	ChunkWorld world;
+	world.Reset();
+	const int floorY = 300;
+	const int slabHalf = 150;
+	for (int wx = ChunkWorld::ChunkW - slabHalf; wx < ChunkWorld::ChunkW + slabHalf; wx++)
+	{
+		auto local = ChunkWorld::LocalOf(wx, floorY);
+		auto [cx, cy] = ChunkWorld::ChunkOf(wx, floorY);
+		world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_METL);
+	}
+	for (int wy = 20; wy < 40; wy++)
+		for (int wx = ChunkWorld::ChunkW - 60; wx < ChunkWorld::ChunkW + 60; wx++)
+		{
+			auto local = ChunkWorld::LocalOf(wx, wy);
+			auto [cx, cy] = ChunkWorld::ChunkOf(wx, wy);
+			world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_SAND);
+		}
+	world.SetActiveBox({ 0, 0 });
+	for (int t = 0; t < 200; t++)
+		world.TickAll();
+	// Surface height per world column: the topmost sand cell.
+	auto surfaceY = [&](int wx) {
+		int best = -1;
+		for (auto &[cx, cy] : world.AllChunkKeys())
+		{
+			auto *sim = world.ResidentSim(cx, cy);
+			if (!sim || cy != 0)
+				continue;
+			for (int ly = CELL; ly < YRES - CELL; ly++)
+				for (int lx = CELL; lx < XRES - CELL; lx++)
+				{
+					if (TYP(sim->pmap[ly][lx]) != PT_SAND)
+						continue;
+					auto w = ChunkWorld::WorldOf(cx, cy, lx, ly);
+					if (w.X == wx && (best < 0 || w.Y < best))
+						best = w.Y;
+				}
+		}
+		return best;
+	};
+	double seamSum = 0, interiorSum = 0;
+	int seamN = 0, interiorN = 0, seamWorst = -1;
+	for (int wx = ChunkWorld::ChunkW - 50; wx < ChunkWorld::ChunkW + 50; wx++)
+	{
+		int s = surfaceY(wx);
+		CHECK(s >= 0, "every poured column still has sand");
+		if (s < 0)
+			continue;
+		bool seam = wx >= ChunkWorld::ChunkW - 2 && wx < ChunkWorld::ChunkW + 2;
+		if (seam)
+		{
+			seamSum += s;
+			seamN++;
+			seamWorst = std::max(seamWorst, s);
+		}
+		else if (wx < ChunkWorld::ChunkW - 15 || wx >= ChunkWorld::ChunkW + 15)
+		{
+			interiorSum += s;
+			interiorN++;
+		}
+	}
+	CHECK(seamN == 4 && interiorN > 0, "surface measured on seam and interior columns");
+	if (seamN && interiorN)
+	{
+		double seamMean = seamSum / seamN, interiorMean = interiorSum / interiorN;
+		std::printf("pile surface: seam mean %.2f, interior mean %.2f, seam worst %d\n", seamMean, interiorMean, seamWorst);
+		CHECK(seamMean <= interiorMean + 1.0, "no groove at the seam: seam surface within one cell of the interior mean");
+		CHECK(seamWorst <= interiorMean + 3.0, "no single seam column dips far below the interior surface");
+	}
+}
+
+// [port v100.2.4] The seventh device verdict scenario: an ANAR
+// cloud expanding across a 4-chunk corner developed a vivid cross —
+// the seam lines behaved differently from the rest of the cloud,
+// because every chunk simulated its edge against an empty frame.
+// The measurement: for Chebyshev rings around the cloud's centroid,
+// compare the share of the ring's particles lying in the cross band
+// (the two columns/rows adjacent to the seam lines) with the share
+// of the ring's CELLS in the band — the seamless expectation. The
+// signed deficit (expected - observed) is computed identically for
+// a control run: a lone chunk with the "cross" drawn through the
+// disc centre where no seam exists. Without the halo the corner
+// run's band population deviates strongly from the control (the
+// seam clamp pins material onto the cross: measured -0.085/-0.091
+// against the control's -0.022/-0.018 at ticks 120/150); with the
+// halo the two agree to within 0.02. The assertion bounds the
+// absolute deviation at 0.04 — twice the halo build's measured
+// deviation, well under the empty-frame build's.
+struct CrossMeasurement
+{
+	double deficit = 0.0; // expected cross share - observed cross share, particle-weighted over rings
+	int particles = 0;
+};
+
+static CrossMeasurement MeasureCross(ChunkWorld &world, Vec2<int> seam)
+{
+	double sx = 0, sy = 0;
+	int n = 0;
+	for (auto &[cx, cy] : world.AllChunkKeys())
+	{
+		auto *sim = world.ResidentSim(cx, cy);
+		if (!sim)
+			continue;
+		for (int i = 0; i < sim->parts.active; i++)
+		{
+			auto &p = sim->parts.data[i];
+			if (p.type != PT_ANAR)
+				continue;
+			auto w = ChunkWorld::WorldOf(cx, cy, int(p.x + 0.5f), int(p.y + 0.5f));
+			sx += w.X;
+			sy += w.Y;
+			n++;
+		}
+	}
+	CrossMeasurement out;
+	if (!n)
+		return out;
+	int cenX = int(sx / n + 0.5), cenY = int(sy / n + 0.5);
+	const int radius = 80;
+	std::map<int, long> ringTotal, ringCross, cellTotal, cellCross;
+	auto band = [&](int wx, int wy) {
+		return wx == seam.X - 1 || wx == seam.X || wy == seam.Y - 1 || wy == seam.Y;
+	};
+	for (auto &[cx, cy] : world.AllChunkKeys())
+	{
+		auto *sim = world.ResidentSim(cx, cy);
+		if (!sim)
+			continue;
+		for (int i = 0; i < sim->parts.active; i++)
+		{
+			auto &p = sim->parts.data[i];
+			if (p.type != PT_ANAR)
+				continue;
+			auto w = ChunkWorld::WorldOf(cx, cy, int(p.x + 0.5f), int(p.y + 0.5f));
+			int r = std::max(std::abs(w.X - cenX), std::abs(w.Y - cenY));
+			if (r > radius)
+				continue;
+			ringTotal[r]++;
+			if (band(w.X, w.Y))
+				ringCross[r]++;
+		}
+	}
+	for (int oy = -radius; oy <= radius; oy++)
+		for (int ox = -radius; ox <= radius; ox++)
+		{
+			int r = std::max(std::abs(ox), std::abs(oy));
+			cellTotal[r]++;
+			if (band(cenX + ox, cenY + oy))
+				cellCross[r]++;
+		}
+	double expected = 0.0, observed = 0.0, total = 0.0;
+	for (auto &[r, cnt] : ringTotal)
+	{
+		if (r < 4 || cnt == 0)
+			continue;
+		double frac = double(cellCross[r]) / double(cellTotal[r]);
+		expected += frac * cnt;
+		observed += ringCross[r];
+		total += cnt;
+		out.particles += int(cnt);
+	}
+	if (total > 0)
+		out.deficit = (expected - observed) / total;
+	return out;
+}
+
+// Ticks the cloud world, measuring at the given tick counts.
+// Returns the measurements in order.
+static std::vector<CrossMeasurement> RunCloudWorld(ChunkWorld &world, bool corner, const std::vector<int> &measureTicks)
+{
+	world.Reset();
+	Vec2<int> centre = corner ? Vec2<int>{ ChunkWorld::ChunkW, ChunkWorld::ChunkH }
+	                          : Vec2<int>{ ChunkWorld::ChunkW / 2, ChunkWorld::ChunkH / 2 };
+	int seedIx = 0;
+	auto seedChunk = [&](int cx, int cy) {
+		auto *sim = world.WriteSim(cx, cy);
+		sim->rng.seed(0xC0FFEE + 7919 * (seedIx++));
+		return sim;
+	};
+	if (corner)
+	{
+		seedChunk(0, 0);
+		seedChunk(1, 0);
+		seedChunk(0, 1);
+		seedChunk(1, 1);
+	}
+	else
+	{
+		seedChunk(0, 0);
+	}
+	const int discR = 12;
+	for (int wy = centre.Y - discR; wy <= centre.Y + discR; wy++)
+		for (int wx = centre.X - discR; wx <= centre.X + discR; wx++)
+		{
+			if ((wx - centre.X) * (wx - centre.X) + (wy - centre.Y) * (wy - centre.Y) > discR * discR)
+				continue;
+			auto local = ChunkWorld::LocalOf(wx, wy);
+			auto [cx, cy] = ChunkWorld::ChunkOf(wx, wy);
+			world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_ANAR);
+		}
+	world.SetActiveBox({ 0, 0 });
+	std::vector<CrossMeasurement> out;
+	int last = measureTicks.empty() ? 0 : measureTicks.back();
+	for (int t = 1; t <= last; t++)
+	{
+		world.TickAll();
+		if (std::find(measureTicks.begin(), measureTicks.end(), t) != measureTicks.end())
+			out.push_back(MeasureCross(world, centre));
+	}
+	return out;
+}
+
+static void TestHaloCloudContinuity()
+{
+	const std::vector<int> ticks = { 120, 150 };
+	std::vector<CrossMeasurement> cornerM, controlM;
+	uint64_t cornerGhosts = 0;
+	{
+		ChunkWorld w;
+		cornerM = RunCloudWorld(w, true, ticks);
+		cornerGhosts = w.GetDiagnostics().haloGhosts;
+	}
+	{
+		ChunkWorld w;
+		controlM = RunCloudWorld(w, false, ticks);
+	}
+	CHECK(cornerGhosts > 0, "halo was installed while the cloud crossed the corner");
+	for (size_t k = 0; k < ticks.size(); k++)
+	{
+		std::printf("cloud cross deficit at tick %d: corner %.4f (%d particles), control %.4f (%d particles)\n",
+		            ticks[k], cornerM[k].deficit, cornerM[k].particles, controlM[k].deficit, controlM[k].particles);
+		CHECK(cornerM[k].particles > 300, "the corner cloud expanded and was measured");
+		CHECK(controlM[k].particles > 300, "the control cloud expanded and was measured");
+		CHECK(std::abs(cornerM[k].deficit - controlM[k].deficit) <= 0.04,
+		      "no persistent cross: the corner cloud's seam-band population matches the seamless control");
+	}
+}
+
+// [port v100.2.4] Halo hygiene under load: a busy 2x2 world ticked
+// for 300 ticks conserves its particles exactly, both map
+// consistency directions hold in every chunk after every measured
+// tick, the halo really was installed, and a world save/load
+// round-trip afterwards is exact — ghosts never leak into saves.
+static void TestHaloConservation()
+{
+	ChunkWorld world;
+	world.Reset();
+	// A floor and a water pool spanning the vertical seam, sand
+	// piles against both seams of the corner, loose dust above.
+	const int floorY = 320;
+	for (int wx = ChunkWorld::ChunkW - 200; wx < ChunkWorld::ChunkW + 200; wx++)
+	{
+		auto local = ChunkWorld::LocalOf(wx, floorY);
+		auto [cx, cy] = ChunkWorld::ChunkOf(wx, floorY);
+		world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_METL);
+	}
+	for (int wy = floorY - 12; wy < floorY; wy++)
+		for (int wx = ChunkWorld::ChunkW - 40; wx < ChunkWorld::ChunkW + 40; wx++)
+		{
+			auto local = ChunkWorld::LocalOf(wx, wy);
+			auto [cx, cy] = ChunkWorld::ChunkOf(wx, wy);
+			world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_WATR);
+		}
+	for (int wy = 40; wy < 52; wy++)
+		for (int wx = ChunkWorld::ChunkW - 30; wx < ChunkWorld::ChunkW + 30; wx++)
+		{
+			auto local = ChunkWorld::LocalOf(wx, wy);
+			auto [cx, cy] = ChunkWorld::ChunkOf(wx, wy);
+			world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_SAND);
+		}
+	for (int i = 0; i < 40; i++)
+	{
+		auto local = ChunkWorld::LocalOf(ChunkWorld::ChunkW - 100 + 5 * i, 100);
+		auto [cx, cy] = ChunkWorld::ChunkOf(ChunkWorld::ChunkW - 100 + 5 * i, 100);
+		world.WriteSim(cx, cy)->create_part(-1, local.X, local.Y, PT_DUST);
+	}
+	world.SetActiveBox({ 0, 0 });
+	int before = TotalParticles(world);
+	CHECK(before > 1000, "busy world built");
+	for (int t = 0; t < 300; t++)
+	{
+		world.TickAll();
+		if (t % 50 == 49)
+			CHECK(TotalParticles(world) == before, "halo ticking conserves the particle count");
+	}
+	CHECK(world.GetDiagnostics().haloGhosts > 0, "halo was installed during the busy ticks");
+	CHECK(world.GetDiagnostics().handovers > 0, "particles still genuinely crossed seams via handover during the busy ticks");
+	int fwd = 0, rev = 0;
+	for (auto &[cx, cy] : world.AllChunkKeys())
+	{
+		auto *sim = world.ResidentSim(cx, cy);
+		if (!sim)
+			continue;
+		fwd += MapConsistencyViolations(sim);
+		rev += MapReverseViolations(sim);
+	}
+	CHECK(fwd == 0, "no particle orphaned from the map after halo ticks");
+	CHECK(rev == 0, "no map entry points at a dead, foreign or misplaced particle after halo ticks");
+	auto data = world.Serialise({ 0, 0 });
+	ChunkWorld loaded;
+	Vec2<int> camOut = { 0, 0 };
+	CHECK(loaded.Deserialise(data, camOut), "busy world deserialises after halo ticks");
+	// The comparison uses rounded cells, not Fingerprint(): the
+	// save format stores a particle's cell and a quantised
+	// temperature (GameSave reconstructs x/y from the cell), so the
+	// strict fingerprint — raw int(x), int(temp) — only round-trips
+	// for static content placed at exact integer coordinates. Type +
+	// rounded cell is the identity the format actually preserves,
+	// and it is what a leaked ghost would break.
+	auto cellFingerprint = [](Simulation *sim) {
+		std::vector<std::tuple<int, int, int>> out;
+		for (int i = 0; i < sim->parts.active; i++)
+		{
+			auto &p = sim->parts.data[i];
+			if (!p.type)
+				continue;
+			out.emplace_back(p.type, int(p.x + 0.5f), int(p.y + 0.5f));
+		}
+		std::sort(out.begin(), out.end());
+		return out;
+	};
+	for (auto &[cx, cy] : world.AllChunkKeys())
+	{
+		auto *beforeSim = world.ResidentSim(cx, cy);
+		if (!beforeSim)
+			continue;
+		auto *after = loaded.WriteSim(cx, cy);
+		CHECK(cellFingerprint(after) == cellFingerprint(beforeSim), "chunk particles exact (type + cell) after the post-halo save/load round trip");
+	}
+}
+
 int main()
 {
 	auto simulationData = std::make_unique<SimulationData>();
@@ -621,6 +1046,10 @@ int main()
 	TestSeamClampIntegrity();
 	TestSeamFlowDirections();
 	TestCompositeSeam();
+	TestHaloSupportPocket();
+	TestHaloPileSurface();
+	TestHaloCloudContinuity();
+	TestHaloConservation();
 
 	std::printf("chunk_tests: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

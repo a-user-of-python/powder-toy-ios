@@ -63,6 +63,11 @@ public:
 		uint64_t handovers = 0;
 		uint64_t sleeps = 0;
 		uint64_t wakes = 0;
+		// [port v100.2.4] Halo: ghost copies installed during the most
+		// recent TickAll, and (cumulative) ghost cells skipped because
+		// the particle array had no room left for them.
+		uint64_t haloGhosts = 0;
+		uint64_t haloShortfalls = 0;
 	};
 
 private:
@@ -90,6 +95,17 @@ private:
 	}
 
 	Chunk &CreateChunk(int cx, int cy); // allocates a fresh resident chunk
+	// [port v100.2.4] Per-tick seam halo (ghost cells), see
+	// docs/INFINITE-DESIGN.md section 12 item 10. InstallHaloFields
+	// runs before the chunk's BeforeSim (the air update consumes the
+	// copied frame values), InstallHaloParticles after it (BeforeSim
+	// rebuilds the particle map from the real particles, which would
+	// erase ghost registrations), RemoveHalo right after the tick.
+	void InstallHaloFields(Simulation &sim, int cx, int cy);
+	void InstallHaloParticles(Simulation &sim, int cx, int cy);
+	void RemoveHalo(Simulation &sim);
+	std::vector<int> haloSlots; // ghost slots of the chunk currently ticking
+	uint64_t haloTickGhosts = 0; // ghosts installed so far in this TickAll
 	void DrainEscapes(Simulation &src, int srcCx, int srcCy);
 	void SleepChunk(Chunk &chunk, int cx, int cy, bool force);
 	bool ChunkIsEmpty(const Chunk &chunk) const;

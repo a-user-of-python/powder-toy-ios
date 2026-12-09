@@ -81,19 +81,28 @@ void Air::update_airh(void)
 	auto &vx = sim.vx;
 	auto &vy = sim.vy;
 	auto &hv = sim.hv;
-	for (auto i=0; i<YCELLS; i++) //sets air temp on the edges every frame
+	// [port] In a chunk of the infinite world the grid edges are
+	// mid-world seams, not the world's boundary: forcing the edge
+	// blocks (two of which are living interior blocks) to the
+	// ambient temperature every tick would bleed heat out of the
+	// world at every seam. The ChunkWorld's halo installs the real
+	// neighbour values in the frame blocks instead (v100.2.4).
+	if (!sim.inChunkWorld)
 	{
-		hv[i][0] = ambientAirTemp;
-		hv[i][1] = ambientAirTemp;
-		hv[i][XCELLS-2] = ambientAirTemp;
-		hv[i][XCELLS-1] = ambientAirTemp;
-	}
-	for (auto i=0; i<XCELLS; i++) //sets air temp on the edges every frame
-	{
-		hv[0][i] = ambientAirTemp;
-		hv[1][i] = ambientAirTemp;
-		hv[YCELLS-2][i] = ambientAirTemp;
-		hv[YCELLS-1][i] = ambientAirTemp;
+		for (auto i=0; i<YCELLS; i++) //sets air temp on the edges every frame
+		{
+			hv[i][0] = ambientAirTemp;
+			hv[i][1] = ambientAirTemp;
+			hv[i][XCELLS-2] = ambientAirTemp;
+			hv[i][XCELLS-1] = ambientAirTemp;
+		}
+		for (auto i=0; i<XCELLS; i++) //sets air temp on the edges every frame
+		{
+			hv[0][i] = ambientAirTemp;
+			hv[1][i] = ambientAirTemp;
+			hv[YCELLS-2][i] = ambientAirTemp;
+			hv[YCELLS-1][i] = ambientAirTemp;
+		}
 	}
 	for (auto y=0; y<YCELLS; y++) //update air temp and velocity
 	{
@@ -267,6 +276,15 @@ void Air::update_air(void)
 	auto &bmap = sim.bmap;
 	if (airMode != AIR_NOUPDATE) //airMode 4 is no air/pressure update
 	{
+		// [port] Same seam reasoning as in update_airh above: in a
+		// chunk, the edge blocks are mid-world, and damping them
+		// toward the ambient edge values every tick (the two inner
+		// damped columns/rows are living interior blocks) sinks
+		// pressure and velocity at every seam. Skipped when the sim
+		// belongs to the ChunkWorld; the halo + the world's seam
+		// relaxation provide the continuity instead (v100.2.4).
+		if (!sim.inChunkWorld)
+		{
 		for (auto i=0; i<YCELLS; i++) //reduces pressure/velocity on the edges every frame
 		{
 			pv[i][       0] = Mix(edgePressure , pv[i][       0], 0.8f);
@@ -296,6 +314,7 @@ void Air::update_air(void)
 			vy[       1][i] = Mix(edgeVelocityY, vy[       1][i], 0.9f);
 			vy[YCELLS-2][i] = Mix(edgeVelocityY, vy[YCELLS-2][i], 0.9f);
 			vy[YCELLS-1][i] = Mix(edgeVelocityY, vy[YCELLS-1][i], 0.9f);
+		}
 		}
 
 		for (auto j=1; j<YCELLS-1; j++) //clear some velocities near walls

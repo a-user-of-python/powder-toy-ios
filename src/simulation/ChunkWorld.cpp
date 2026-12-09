@@ -169,6 +169,7 @@ void ChunkWorld::TickAll()
 	// so outward-moving frame particles are handed over before any
 	// chunk ticks, while they still exist.
 	HandoversFromAll();
+	haloTickGhosts = 0;
 	// Deterministic order: the map key packs (cy, cx), so iteration is
 	// cy-major, cx-minor, as the design note specifies.
 	for (auto &[key, chunk] : chunks)
@@ -176,14 +177,27 @@ void ChunkWorld::TickAll()
 		if (!chunk.sim)
 			continue;
 		int cx = KeyCx(key), cy = KeyCy(key);
+		// [port v100.2.4] Seam halo (ghost cells, design note section
+		// 12 item 10): the frame's air/heat values are copied from the
+		// neighbours before BeforeSim, whose air update consumes
+		// them; the ghost particles go in right after BeforeSim,
+		// whose map rebuild would otherwise erase their registrations
+		// (it rebuilds from the real particles alone); both come out
+		// again before the chunk is handed back, so nothing outside
+		// the tick — rendering, tools, saves, snapshots — ever sees
+		// a ghost.
+		InstallHaloFields(*chunk.sim, cx, cy);
 		chunk.sim->BeforeSim(true);
+		InstallHaloParticles(*chunk.sim, cx, cy);
 		chunk.sim->UpdateParticles(0, NPART);
 		// Particles whose moves ended at this chunk's frame were
 		// recorded as seam escapes by Simulation::move(); hand them
 		// over now, before the next chunk ticks.
 		DrainEscapes(*chunk.sim, cx, cy);
+		RemoveHalo(*chunk.sim);
 		chunk.sim->AfterSim();
 	}
+	diag.haloGhosts = haloTickGhosts;
 	DoAirAndHeatExchange();
 
 	// Residency management: sleep chunks outside the active box that have
@@ -295,6 +309,179 @@ std::vector<std::pair<int, int>> ChunkWorld::AllChunkKeys() const
 	for (auto &[key, chunk] : chunks)
 		keys.push_back({ KeyCx(key), KeyCy(key) });
 	return keys;
+}
+
+// ---------------------------------------------------------------- halo
+// [port v100.2.4] Per-tick seam halo (ghost cells) — design note
+// section 12 item 10. Everything above this line of the tick (the
+// handover machinery) moves particles BETWEEN chunks after decisions
+// are made; the halo instead lets a chunk SEE across its seams while
+// it decides. Before the chunk ticks, its outer CELL-wide frame —
+// dead space as far as its own Simulation is concerned — is filled
+// with read-only copies of the neighbouring chunks' facing interior
+// band: particle occupancy (with the full particle state, so every
+// property the engine consults reads true values) and the air/heat
+// block values. Movement, support, displacement checks, reactions
+// and heat conduction at the seam then behave as they do in the
+// interior. Ownership never crosses: ghosts live in particle slots
+// the allocator cannot hand out (see Simulation::haloBase), are
+// never iterated, counted or saved, and are removed again before
+// the tick ends. Modifications aimed at a ghost are dropped by the
+// engine's [port] guards (the copy is refreshed from its owner next
+// tick anyway); displacement of a ghost is refused outright, as if
+// it were immovable. Neighbours that are absent or sleeping leave
+// their part of the frame empty — the pre-halo behaviour there.
+
+void ChunkWorld::InstallHaloFields(Simulation &sim, int cx, int cy)
+{
+	// Copy each frame block's air/heat values from the world-adjacent
+	// block of the neighbouring chunk. Under the interior tiling a
+	// chunk spans (XCELLS - 2) x (YCELLS - 2) living blocks and local
+	// block b of chunk c sits at world block c * span + b - 1, so a
+	// frame block always faces a neighbouring chunk's interior block
+	// (block 1 or the last interior block). The air update inside
+	// BeforeSim reads exactly these frame blocks when it diffuses
+	// into the interior edge blocks.
+	auto copyBlock = [&](int bx, int by) {
+		int wbx = cx * (XCELLS - 2) + bx - 1;
+		int wby = cy * (YCELLS - 2) + by - 1;
+		int scx = FloorDiv(wbx, XCELLS - 2);
+		int scy = FloorDiv(wby, YCELLS - 2);
+		auto *src = ResidentSim(scx, scy);
+		if (!src || src == &sim)
+			return;
+		int sbx = wbx - scx * (XCELLS - 2) + 1;
+		int sby = wby - scy * (YCELLS - 2) + 1;
+		sim.pv[by][bx] = src->pv[sby][sbx];
+		sim.vx[by][bx] = src->vx[sby][sbx];
+		sim.vy[by][bx] = src->vy[sby][sbx];
+		sim.hv[by][bx] = src->hv[sby][sbx];
+		sim.fvx[by][bx] = src->fvx[sby][sbx];
+		sim.fvy[by][bx] = src->fvy[sby][sbx];
+	};
+	for (int by = 0; by < YCELLS; by++)
+	{
+		copyBlock(0, by);
+		copyBlock(XCELLS - 1, by);
+	}
+	for (int bx = 1; bx < XCELLS - 1; bx++)
+	{
+		copyBlock(bx, 0);
+		copyBlock(bx, YCELLS - 1);
+	}
+}
+
+void ChunkWorld::InstallHaloParticles(Simulation &sim, int cx, int cy)
+{
+	haloSlots.clear();
+	// The 8 neighbours, indexed [dy + 1][dx + 1]; null when absent
+	// or sleeping (that part of the frame stays empty then).
+	Simulation *nbr[3][3] = {};
+	bool anyNeighbour = false;
+	for (int dy = -1; dy <= 1; dy++)
+		for (int dx = -1; dx <= 1; dx++)
+			if (dx || dy)
+			{
+				nbr[dy + 1][dx + 1] = ResidentSim(cx + dx, cy + dy);
+				anyNeighbour = anyNeighbour || nbr[dy + 1][dx + 1] != nullptr;
+			}
+	if (!anyNeighbour)
+		return;
+
+	int cursor = NPART; // next ghost slot, descending from the array top
+	bool full = false;  // latched when the array has no room left
+	auto tryInstall = [&](unsigned entry, bool energy, Simulation &src, int lx, int ly, float shiftX, float shiftY) {
+		if (!entry || full)
+			return;
+		// A frame cell already holding a real particle keeps it:
+		// that particle is what this sim would have seen before the
+		// halo existed, and the existing machinery (frame kill,
+		// rescue scan) deals with it.
+		if (energy ? sim.photons[ly][lx] : sim.pmap[ly][lx])
+			return;
+		if (cursor - 1 < sim.parts.active)
+		{
+			// The chunk is nearly full; degrade to a partial halo
+			// rather than collide with real particle slots.
+			full = true;
+			diag.haloShortfalls++;
+			return;
+		}
+		int slot = --cursor;
+		const auto &sp = src.parts.data[ID(entry)];
+		auto &gp = sim.parts.data[slot];
+		gp = sp;
+		gp.x = sp.x + shiftX;
+		gp.y = sp.y + shiftY;
+		if (energy)
+			sim.photons[ly][lx] = PMAP(slot, sp.type);
+		else
+			sim.pmap[ly][lx] = PMAP(slot, sp.type);
+		haloSlots.push_back(slot);
+		haloTickGhosts++;
+	};
+	// Walk the frame band. A frame local names, through WorldOf, a
+	// world cell in a neighbouring chunk (frame locals map onto the
+	// neighbours' territory — the seam's other side); the source
+	// cell follows from the shared LocalOf conversion, so edges and
+	// corners take the same path. The ghost's float position is the
+	// source particle's, translated by the whole-chunk offset, so
+	// its rounded cell is exactly the frame cell it registers in.
+	for (int ly = 0; ly < YRES; ly++)
+	{
+		for (int lx = 0; lx < XRES; lx++)
+		{
+			if (!(lx < CELL || lx >= XRES - CELL || ly < CELL || ly >= YRES - CELL))
+				continue;
+			auto w = WorldOf(cx, cy, lx, ly);
+			auto [scx, scy] = ChunkOf(w.X, w.Y);
+			auto *src = nbr[scy - cy + 1][scx - cx + 1];
+			if (!src)
+				continue;
+			auto sl = LocalOf(w.X, w.Y);
+			float shiftX = float((scx - cx) * ChunkW);
+			float shiftY = float((scy - cy) * ChunkH);
+			tryInstall(src->pmap[sl.Y][sl.X], false, *src, lx, ly, shiftX, shiftY);
+			tryInstall(src->photons[sl.Y][sl.X], true, *src, lx, ly, shiftX, shiftY);
+		}
+	}
+	if (!haloSlots.empty())
+	{
+		sim.haloBase = cursor;
+		sim.parts.allocCeiling = cursor;
+	}
+}
+
+void ChunkWorld::RemoveHalo(Simulation &sim)
+{
+	if (sim.haloBase >= NPART)
+	{
+		haloSlots.clear();
+		return;
+	}
+	// Clear every map registration that still names a ghost slot.
+	// Ghosts were registered in the frame band and the engine paths
+	// that could move a registration (the displacement swap above
+	// all) refuse to touch them, so the band scan is exhaustive; a
+	// real particle created into a frame cell during the tick has a
+	// smaller id and is left alone.
+	for (int ly = 0; ly < YRES; ly++)
+	{
+		for (int lx = 0; lx < XRES; lx++)
+		{
+			if (!(lx < CELL || lx >= XRES - CELL || ly < CELL || ly >= YRES - CELL))
+				continue;
+			if (sim.pmap[ly][lx] && ID(sim.pmap[ly][lx]) >= sim.haloBase)
+				sim.pmap[ly][lx] = 0;
+			if (sim.photons[ly][lx] && ID(sim.photons[ly][lx]) >= sim.haloBase)
+				sim.photons[ly][lx] = 0;
+		}
+	}
+	for (int slot : haloSlots)
+		sim.parts.data[slot].type = PT_NONE;
+	haloSlots.clear();
+	sim.parts.allocCeiling = NPART;
+	sim.haloBase = NPART;
 }
 
 // ---------------------------------------------------------------- seams

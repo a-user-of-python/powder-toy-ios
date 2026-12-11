@@ -357,7 +357,17 @@ ui::Point GameController::PointTranslate(ui::Point point)
 	if(point.X < 0)
 		point.X = 0;
 
-	return gameModel->AdjustZoomCoords(point);
+	// [port v100.1.5] Two conversions can apply to a sim point, and
+	// they are kept disjoint: inside the magnifier window the
+	// magnifier's own mapping wins (it is a frame-space overlay);
+	// everywhere else the sim view zoom (GameModel::ViewToSimPoint)
+	// converts. Callers only pass sim-intent points (clamped into the
+	// sim rect above, as upstream); UI components never come through
+	// here — they receive raw frame points from the window dispatch,
+	// which is what keeps UI hit-testing exact at every zoom level.
+	if (gameModel->MouseInZoom(point))
+		return gameModel->AdjustZoomCoords(point);
+	return gameModel->ViewToSimPoint(point);
 }
 
 ui::Point GameController::NormaliseBlockCoord(ui::Point point)
@@ -1805,4 +1815,35 @@ void GameController::SetToolIndex(ByteString identifier, std::optional<int> inde
 FrameTime *GameController::GetFrameTime() const
 {
 	return gameModel->frameTime.get();
+}
+
+// [port v100.1.5] Sim view zoom forwards (see GameController.h).
+float GameController::GetViewZoom()
+{
+	return gameModel->GetViewZoom();
+}
+
+Vec2<float> GameController::GetViewPan()
+{
+	return gameModel->GetViewPan();
+}
+
+void GameController::ZoomViewAt(float newZoom, Vec2<float> anchorFrame)
+{
+	gameModel->SetViewZoom(newZoom, anchorFrame);
+}
+
+void GameController::PanViewBy(Vec2<float> fingerDeltaFrame)
+{
+	gameModel->PanViewBy(fingerDeltaFrame);
+}
+
+void GameController::ResetViewZoom()
+{
+	gameModel->ResetViewZoom();
+}
+
+bool GameController::CheckViewTransform()
+{
+	return gameModel->CheckViewTransform();
 }

@@ -122,6 +122,16 @@ public:
 	void CopyRegion(ui::Point point1, ui::Point point2);
 	void CutRegion(ui::Point point1, ui::Point point2);
 	void Update();
+	// [port v100.1.5] Sim view zoom forwards: the touch layer's
+	// pinch/pan/reset gestures drive the game-side view in GameModel,
+	// and the view needs the model for its zoomed blit.
+	GameModel *GetGameModel() { return gameModel; }
+	float GetViewZoom();
+	Vec2<float> GetViewPan();
+	void ZoomViewAt(float newZoom, Vec2<float> anchorFrame);
+	void PanViewBy(Vec2<float> fingerDeltaFrame);
+	void ResetViewZoom();
+	bool CheckViewTransform();
 	bool GetPaused() const;
 	void SetPaused(bool pauseState);
 	void SetPaused();

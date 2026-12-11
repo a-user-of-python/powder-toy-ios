@@ -1729,6 +1729,155 @@ void GameModel::AfterSim()
 	CommandInterface::Ref().HandleEvent(AfterSimEvent{});
 }
 
+// [port v100.1.5] Sim view zoom (state and rationale in GameModel.h;
+// mechanism ported from v100.2.1, classic single simulation).
+
+static void ClampViewPanValues(float zoom, Vec2<float> &pan)
+{
+	// Per axis: if the visible span covers the whole window the view
+	// is centred (at zoom 1 the span IS the canvas, so pan is exactly
+	// 0 and the view is the identity); otherwise the visible region
+	// must stay inside the canvas.
+	auto clampAxis = [](float p, float span, float size) {
+		if (span >= size)
+			return (size - span) * 0.5f;
+		if (p < 0.0f)
+			return 0.0f;
+		if (p > size - span)
+			return size - span;
+		return p;
+	};
+	pan.X = clampAxis(pan.X, XRES / zoom, float(XRES));
+	pan.Y = clampAxis(pan.Y, YRES / zoom, float(YRES));
+}
+
+void GameModel::SetViewZoom(float newZoom, Vec2<float> anchorFrame)
+{
+	newZoom = std::clamp(newZoom, ViewZoomMin, ViewZoomMax);
+	// The sim cell under the anchor stays under the anchor:
+	// cell = pan + anchor / zoom, solved for the new pan.
+	Vec2<float> cell = {
+		viewPan.X + anchorFrame.X / viewZoom,
+		viewPan.Y + anchorFrame.Y / viewZoom
+	};
+	viewZoom = newZoom;
+	viewPan = {
+		cell.X - anchorFrame.X / viewZoom,
+		cell.Y - anchorFrame.Y / viewZoom
+	};
+	ClampViewPanValues(viewZoom, viewPan);
+}
+
+void GameModel::PanViewBy(Vec2<float> fingerDeltaFrame)
+{
+	if (viewZoom <= 1.0f)
+		return;
+	viewPan.X -= fingerDeltaFrame.X / viewZoom;
+	viewPan.Y -= fingerDeltaFrame.Y / viewZoom;
+	ClampViewPanValues(viewZoom, viewPan);
+}
+
+void GameModel::ResetViewZoom()
+{
+	viewZoom = 1.0f;
+	viewPan = { 0.0f, 0.0f };
+}
+
+ui::Point GameModel::ViewToSimPoint(ui::Point framePoint) const
+{
+	// UI areas (the tool strip at x >= XRES, the bottom bar at
+	// y >= YRES, and everything else outside the sim rect) are never
+	// converted, at any zoom: the boundary is the sim rect itself.
+	if (viewZoom <= 1.0f || framePoint.X < 0 || framePoint.Y < 0 || framePoint.X >= XRES || framePoint.Y >= YRES)
+		return framePoint;
+	return ui::Point(
+		std::clamp(int(std::floor(viewPan.X + framePoint.X / viewZoom)), 0, XRES - 1),
+		std::clamp(int(std::floor(viewPan.Y + framePoint.Y / viewZoom)), 0, YRES - 1));
+}
+
+Vec2<float> GameModel::SimToFramePoint(Vec2<float> cell) const
+{
+	return {
+		(cell.X - viewPan.X) * viewZoom,
+		(cell.Y - viewPan.Y) * viewZoom
+	};
+}
+
+bool GameModel::CheckViewTransform()
+{
+	// Save the live view; the probes run against synthetic states and
+	// the live state is restored exactly before returning.
+	float savedZoom = viewZoom;
+	Vec2<float> savedPan = viewPan;
+	bool ok = true;
+	auto expect = [&ok](bool cond) { ok = ok && cond; };
+
+	// UI probes: the bottom bar's centre, the tool strip's centre,
+	// the frame's bottom-right corner and the two points just outside
+	// the sim rect's far edges. Every one must map to itself at 1x
+	// AND at 8x — the UI does not move when the sim zooms.
+	const ui::Point uiProbes[] = {
+		{ WINDOWW / 2, YRES + MENUSIZE / 2 },
+		{ XRES + BARSIZE / 2, YRES / 2 },
+		{ WINDOWW - 1, WINDOWH - 1 },
+		{ XRES, YRES - 1 },
+		{ XRES - 1, YRES },
+	};
+	for (float z : { 1.0f, ViewZoomMax })
+	{
+		viewZoom = z;
+		viewPan = { (XRES - XRES / z) * 0.5f, (YRES - YRES / z) * 0.5f };
+		for (auto p : uiProbes)
+		{
+			auto q = ViewToSimPoint(p);
+			expect(q.X == p.X && q.Y == p.Y);
+		}
+	}
+
+	// Sim probes at 8x, with the view panned to a non-trivial origin:
+	// the visible region's corner and centre cells must round-trip
+	// through the display sampling (frame position of the cell
+	// centre, converted back) to the same cell.
+	viewZoom = ViewZoomMax;
+	viewPan = { 100.25f, 40.5f };
+	ClampViewPanValues(viewZoom, viewPan);
+	Vec2<float> span = { XRES / viewZoom, YRES / viewZoom };
+	const Vec2<float> cellProbes[] = {
+		viewPan,
+		viewPan + span * 0.5f,
+		{ viewPan.X + span.X - 1.0f, viewPan.Y + span.Y - 1.0f },
+		{ viewPan.X + span.X - 1.0f, viewPan.Y },
+		{ viewPan.X, viewPan.Y + span.Y - 1.0f },
+	};
+	for (auto cell : cellProbes)
+	{
+		auto frame = SimToFramePoint(cell + Vec2<float>{ 0.5f, 0.5f });
+		auto back = ViewToSimPoint(ui::Point(int(frame.X), int(frame.Y)));
+		expect(std::abs(back.X - int(std::floor(cell.X))) <= 1);
+		expect(std::abs(back.Y - int(std::floor(cell.Y))) <= 1);
+	}
+	// The boundary itself: the sim rect's last point converts through
+	// the zoom (it is the visible region's last cell), proving the
+	// sim region is fully covered — no dead band inside the rect.
+	{
+		auto last = ViewToSimPoint(ui::Point(XRES - 1, YRES - 1));
+		expect(last.X == int(std::floor(viewPan.X + (XRES - 1) / viewZoom)));
+		expect(last.Y == int(std::floor(viewPan.Y + (YRES - 1) / viewZoom)));
+	}
+	// And at 1x the conversion is the identity over the whole frame.
+	viewZoom = 1.0f;
+	viewPan = { 0.0f, 0.0f };
+	for (auto p : { ui::Point(0, 0), ui::Point(XRES / 2, YRES / 2), ui::Point(XRES - 1, YRES - 1) })
+	{
+		auto q = ViewToSimPoint(p);
+		expect(q.X == p.X && q.Y == p.Y);
+	}
+
+	viewZoom = savedZoom;
+	viewPan = savedPan;
+	return ok;
+}
+
 Tool *GameModel::GetToolByIndex(int index)
 {
 	if (index < 0 || index >= int(tools.size()))

@@ -69,6 +69,24 @@ private:
 	void InitTools();
 
 	std::unique_ptr<Simulation> sim;
+	// [port v100.1.5] Sim view zoom (mechanism from the v100.2.1
+	// sim-only zoom, on the classic single simulation): the pinch
+	// zoom applies ONLY to the simulation area. v100.1.4 implemented
+	// it in the SDL renderer's whole-screen present transform, so the
+	// bottom bar, the tool strip and every menu scaled with the sim.
+	// The view lives here, on the game side of the frame: GameView
+	// samples the sim's rendered pixels through it when it blits them
+	// into the frame, and GameController::PointTranslate converts
+	// pointer points through its exact inverse. UI points (outside
+	// the sim rect) are never converted — the two regions meet at the
+	// sim rect's edge with no dead band and no overlap. viewPan is the
+	// sim cell at the visible region's top-left corner; the visible
+	// region spans XRES/viewZoom x YRES/viewZoom cells and is clamped
+	// inside the classic 612x384 canvas, so at zoom 1 pan is exactly
+	// (0,0) and the view is the identity. There is no world beyond
+	// the canvas to travel into.
+	float viewZoom = 1.0f;
+	Vec2<float> viewPan = { 0.0f, 0.0f };
 	bool paused = false;
 	int queuedFrames = 0;
 	Renderer * ren;
@@ -332,6 +350,36 @@ public:
 	void UpdateUpTo(int upTo);
 	void BeforeSim();
 	void AfterSim();
+
+	// [port v100.1.5] Sim view zoom API (see the viewZoom member).
+	// Zoom range matches the v100.1.4 gesture: 1x to 8x.
+	static constexpr float ViewZoomMin = 1.0f;
+	static constexpr float ViewZoomMax = 8.0f;
+	float GetViewZoom() const { return viewZoom; }
+	Vec2<float> GetViewPan() const { return viewPan; }
+	// Set the zoom, keeping the sim cell under anchorFrame (a
+	// frame-space point inside the sim rect) under the anchor.
+	void SetViewZoom(float newZoom, Vec2<float> anchorFrame);
+	// Pan by a finger delta in frame pixels: the view moves with the
+	// finger, so the visible region's origin moves the other way,
+	// scaled by the zoom. Clamped inside the classic canvas; a no-op
+	// at zoom 1.
+	void PanViewBy(Vec2<float> fingerDeltaFrame);
+	void ResetViewZoom();
+	// The one pointer conversion for the sim view: a frame-space
+	// point inside the sim rect maps to the sim cell displayed
+	// there; any other point (UI areas) is returned unchanged, at
+	// every zoom level.
+	ui::Point ViewToSimPoint(ui::Point framePoint) const;
+	// The display direction: the frame-space position at which a
+	// sim cell is drawn. Exact inverse of ViewToSimPoint.
+	Vec2<float> SimToFramePoint(Vec2<float> cell) const;
+	// Self-check for the view mapping (the touch layer runs it
+	// alongside its display-transform check): UI probe points map
+	// identically at 1x and 8x, the sim rect's boundary is exact, and
+	// visible-region corner/centre cells round-trip through the
+	// display sampling. Restores the live view state before returning.
+	bool CheckViewTransform();
 
 	GameView *GetView() const
 	{

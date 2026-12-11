@@ -286,3 +286,68 @@ Changed in `src/PowderToySDL.cpp` (all inside `#ifdef TPT_IOS`):
   ≈ 0–6 px against 15–30 px targets) survived. Finger taps use the
   same conversion and were displaced identically; the shared-transform
   fix above covers both. No palette code changed.
+
+## Port v100.1.5 — classic canvas with the modern zoom (branch `classic-zoom`)
+
+This branch starts from port v100.1.3 — the last build before any
+zoom: the classic single-screen simulation (612×384, upstream edge
+rules, `.cps` saves) — and adds the modern zoom/camera that was
+developed afterwards, without the infinite canvas. There are no
+chunks, no world camera travel, no `.ptw` format and no
+infinite/standard toggle on this branch; everything not listed here
+is exactly as in v100.1.3 (online features off, Lua 5.2, Documents
+data folder with file sharing, bundle id `com.user.powdertoy`,
+minimum iOS 15, fullscreen). The bundle version is now 100.1.5
+(`ios/Info.plist`; the upstream release this port is based on remains
+v100.1.400).
+
+What was ported, and from where:
+
+- **Gesture layer** (pinch to zoom about the pinch midpoint,
+  two-finger drag to pan, two-finger double tap to reset), first
+  added in v100.1.4 — but not v100.1.4's implementation, which
+  folded the zoom into the whole-screen present transform and so
+  scaled the bottom bar, tool strip and menus with the sim.
+- **Sim-only zoom mechanism** from v100.2.1, minus its chunk
+  tiling: the view state (`viewZoom`/`viewPan`, 1×–8×) lives in
+  `GameModel` (`SetViewZoom`/`PanViewBy`/`ResetViewZoom`/
+  `ViewToSimPoint`/`SimToFramePoint`/`CheckViewTransform`),
+  `GameView::OnDraw` samples the sim's rendered pixels through it
+  (the tool strip column is copied 1:1 and all UI is drawn after, at
+  normal size; brush/selection/stamp overlays follow the view), and
+  `GameController::PointTranslate` converts sim points through its
+  exact inverse while UI points are never converted.
+  `GameController` forwards `ZoomViewAt`/`PanViewBy`/
+  `ResetViewZoom`/`CheckViewTransform` for the touch layer, and
+  `GameView::SnapAnchor` prevents double conversion of snap anchors
+  while zoomed. The classic `RenderSimulation` is unchanged.
+- **Finger-camera / Pencil-draws input routing** from v100.2.2
+  (`src/PowderToySDL.cpp`): a finger touching down inside the sim
+  rect with the game view on top is latched as a camera stroke —
+  drags pan, taps and holds do nothing, and no event of the stroke
+  reaches the engine as a mouse event. A single two-finger tap does
+  nothing (no secondary placement); a two-finger double tap resets
+  the view. The Pencil is the drawing tool: exact-tip placement at
+  any zoom, taps are clicks everywhere, long-press pick, optional
+  pressure brush. Finger behaviour outside the sim area (palette,
+  bottom bar, dialogs, scroll panels, tool strip) is unchanged, and
+  with a dialog or menu on top every touch is a UI touch.
+- **Adaptation to the classic canvas:** v100.2.2's camera pan spent
+  leftover delta on travelling the chunked world, including all of
+  it at zoom 1. Here `TouchCameraPanBy` spends the delta only on
+  the zoomed view's pan, which clamps the visible region inside
+  the classic canvas; at zoom 1 panning does nothing, and a pan
+  that reaches the canvas edge stops there. The world-travel
+  remainder accumulator is gone with the world.
+- The touch transform self-check (v100.1.3) now also runs
+  `GameModel::CheckViewTransform` when a gesture settles: UI probe
+  points must map identically at 1× and 8× and sim cells must
+  round-trip through the view.
+- `tests/classic_zoom_host_test.py` — a host test (no iOS SDK
+  needed) that extracts the shipped zoom implementation from
+  `GameModel.cpp`, compiles it against stubs, and checks the
+  screen→sim mapping at 1×/2×/8× with pan, Pencil-tip cells, UI
+  points staying unconverted, pan clamping at the canvas edges,
+  and the input-routing guards in `PowderToySDL.cpp` (finger in the
+  sim area produces no placement; Pencil produces placement; finger
+  UI tap clicks).

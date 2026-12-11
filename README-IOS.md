@@ -37,6 +37,12 @@ portrait the image keeps its shape with bars above and below instead
 beyond recognition); the game remains fully usable, and input follows
 the letterboxed picture there too.
 
+This is the **classic** build (port v100.1.5, branch `classic-zoom`):
+the original single-screen 612×384 simulation with its upstream edge
+rules and `.cps` saves, plus the modern zoom described below. There
+is no infinite canvas on this branch — zooming and panning move a
+camera over the one classic canvas and stop at its edges.
+
 ## Touch controls
 
 The desktop interface expects a mouse and keyboard; the port maps touch
@@ -44,18 +50,18 @@ onto it as follows:
 
 | Gesture | Effect |
 | --- | --- |
-| Tap | Left click (select, press buttons, place one brush stamp) |
-| Drag with one finger | Draw / drag, exactly like holding the left mouse button |
-| Drag in a scrollable dialog | Scrolls it, with momentum (upstream TouchUI panning) |
-| Drag sideways on the bottom tool strip | Scrolls the strip; does not select a tool on release |
-| Long press (hold ~½ s; small wobbles are fine) | Picks/samples the element under your finger — it becomes your selected element, as on desktop with a middle click (watch the selected element in the bottom bar change) |
-| Two-finger tap | Right click (draws with the secondary element — the eraser by default) |
-| Pinch / spread two fingers | Changes brush size (mouse wheel); resizes the zoom window while it is up |
-| Drag with two fingers | Scrolls the panel under your fingers |
+| Pinch / spread two fingers in the simulation area | Zooms the simulation view (1×–8×), centred on the pinch midpoint; only the sim zooms — the bottom bar, tool strip and menus stay normal size |
+| Drag with one finger in the simulation area | Pans the zoomed view (content tracks your finger, stopping at the canvas edge); at 1× it does nothing. Fingers never place elements |
+| Drag with two fingers in the simulation area | Pans the camera, alongside any pinch |
+| Two-finger double tap | Resets the view to 1× (a single two-finger tap does nothing) |
+| Tap outside the simulation area | Left click (select an element, press buttons, menus, dialogs) |
+| Drag outside the simulation area | Left-button drag (scrolls panels via upstream TouchUI panning, scrolls the tool strip) |
+| Pinch / two-finger drag starting outside the simulation area | Mouse wheel at the midpoint (scrolls panels and menus; the view does not move) |
 
-While you draw, the game's zoom window (magnifier) appears and follows
-your finger so you can see the cells you are placing; it hides again when
-you lift your finger, unless you turned it on yourself.
+Fingers are the camera; the Apple Pencil (below) is the drawing tool.
+A finger tap or hold inside the simulation area does nothing — no
+tap-to-place and no finger long-press pick — so a drag meant to move
+the camera can never place elements instead.
 
 ## Apple Pencil
 
@@ -67,11 +73,14 @@ scrolling, dialogs — and is treated specially in the simulation view:
   it — a Pencil tap is a click just like a finger tap, delivered at the
   exact tip position.
 - **Exact placement**: a Pencil stroke presses at the precise cell
-  under the tip and draws from there. The finger aids do not apply: no
-  magnifier zoom window, so nothing comes between the tip and the cell
-  being placed. (A stroke is recognised after a few screen pixels of
-  movement so that taps stay taps; the stroke still starts at the exact
-  point where the tip touched down.)
+  under the tip and draws from there, at any view zoom. The finger
+  aids do not apply: no magnifier zoom window, so nothing comes
+  between the tip and the cell being placed. (A stroke is recognised
+  after a few screen pixels of movement so that taps stay taps; the
+  stroke still starts at the exact point where the tip touched down.)
+- **Long-press pick**: holding the Pencil still for ~½ s picks/samples
+  the element under the tip — it becomes your selected element, as on
+  desktop with a middle click.
 - **Detection**: SDL2's iOS backend reports the Pencil as a regular
   direct touch — there is no separate "pencil" device type to query — but
   it forwards the Pencil's real pressure while a finger on iPad always
@@ -83,8 +92,7 @@ scrolling, dialogs — and is treated specially in the simulation view:
   (in the Documents folder) and Pencil pressure scales the brush while
   you draw — light touch ≈ half your chosen brush size, full force ≈
   1.5×. Your chosen brush size is restored when the stroke ends.
-- Long-press pick and two-finger gestures work with the Pencil as with a
-  finger. Pencil *hover* (drawing without touching the screen) is not
+- Pencil *hover* (drawing without touching the screen) is not
   exposed by SDL2's touch events and is not supported.
 
 Text fields (save names, search, the console, …) raise the iOS keyboard

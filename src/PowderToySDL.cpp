@@ -4,6 +4,7 @@
 #include "Config.h"
 #include "gui/interface/Engine.h"
 #include "gui/game/GameController.h" // [port] for the touch layer's zoom window control
+#include "gui/game/GameView.h" // [port] for the touch layer's game-view-on-top test (v100.2.2)
 #include "prefs/GlobalPrefs.h" // [port] for the touch layer's Pencil pressure setting
 #include "graphics/Graphics.h"
 #include "common/platform/Platform.h"
@@ -142,6 +143,29 @@ static void CalculateMousePosition(int *x, int *y)
 // more than the full height of the bottom tool strip, which is why
 // the element palette could not be tapped at all while mid-screen
 // menus still worked (third device verdict). See CHANGES.md.
+//
+// Port v100.1.4 added pinch zoom of the view as a camera over this
+// same transform — and that was wrong (fourth device verdict,
+// v100.2.1): folding the zoom into the whole-screen present
+// transform scaled EVERYTHING, the bottom bar, the tool strip and
+// every menu along with the sim. The zoom now lives on the game
+// side, where the sim's pixels are blitted into the frame
+// (GameModel's view state; GameView::OnDraw samples through it;
+// GameController::PointTranslate converts pointer points through
+// its exact inverse, sim rect only), and this renderer state is
+// once again always exactly the v100.1.3 base transform: the UI
+// renders and hit-tests at its normal size at every zoom level,
+// and touch conversion here only ever describes the base frame.
+// The gesture layer below drives the game-side view through
+// GameController (ZoomViewAt / PanViewBy / ResetViewZoom). The base
+// transform is still captured from SDL's own state rather than
+// recomputed, because the gesture layer converts normalised finger
+// motion into frame pixels through the capture. The self-check
+// below probes the base mapping over the whole frame and, appended
+// to it, the game-side view mapping (GameModel::CheckViewTransform:
+// UI points identical at 1x and 8x, sim points round-tripping at
+// the visible region's corners and centre); it runs when a gesture
+// settles, as well as on output geometry changes.
 
 // Convert a normalised touch position (0..1 across the window) to
 // game coordinates, through the renderer's current transform state.
@@ -160,17 +184,113 @@ static bool TouchStretchActive(int outW, int outH)
 	return outW > 0 && outW >= outH && outW * WINDOWH != outH * WINDOWW;
 }
 
-// [port] Proof, run once per output geometry and printed to stderr
-// (visible in the device console log), that the input transform is
-// the display transform. For probe points at the game corners, the
-// centre and the edge midpoints:
-//   - coverage, in stretch mode: the point's window position must be
-//     the same fraction of the window as the point is of the game —
+// The base transform for the current output, captured from SDL's
+// own state (see TouchCaptureBase): the gesture layer converts
+// normalised finger positions and motion into frame coordinates
+// through it (TouchNormalisedToBase), which is the one place the
+// capture is still needed now that the view zoom is game-side
+// (v100.2.1). The base frame measures an output position in game
+// units: (output px - base origin) / base scale.
+static bool touchBaseValid = false;
+static bool touchBaseStretch = false;
+static int touchBaseOutW = 0, touchBaseOutH = 0;
+static float touchBaseScaleX = 1.0f, touchBaseScaleY = 1.0f;   // output px per game px
+static float touchBaseOriginX = 0.0f, touchBaseOriginY = 0.0f; // output px of game (0, 0)
+static SDL_Renderer *touchBaseRenderer = nullptr;
+
+// What TouchApplyDisplayTransform last installed, so output geometry
+// changes are noticed.
+static SDL_Renderer *touchAppliedRenderer = nullptr;
+static int touchAppliedOutW = -1, touchAppliedOutH = -1;
+
+// The self-check runs when the view has settled: set on output
+// geometry changes and by the gesture layer when a zoom/pan gesture
+// ends or the view is reset; cleared when the check runs. While a
+// gesture is active the flag is held off so a pinch does not spam it.
+static bool touchCheckPending = true;
+static bool touchViewGestureActive = false;
+
+// Convert a normalised touch position (0..1 across the window) to the
+// base frame: its position in game units at zoom 1.
+static void TouchNormalisedToBase(float nx, float ny, float &u, float &v)
+{
+	if (!touchBaseValid)
+	{
+		u = nx * float(WINDOWW);
+		v = ny * float(WINDOWH);
+		return;
+	}
+	u = (nx * float(touchBaseOutW) - touchBaseOriginX) / touchBaseScaleX;
+	v = (ny * float(touchBaseOutH) - touchBaseOriginY) / touchBaseScaleY;
+}
+
+// Zoom about a normalised anchor position: the sim cell under the
+// anchor stays under the anchor. Used by the pinch gesture with the
+// pinch midpoint as the anchor. [port v100.2.1] The view itself is
+// game-side (GameModel); this only converts the anchor from
+// normalised touch coordinates to frame coordinates — through the
+// BASE mapping, the only mapping this file owns any more — and
+// forwards.
+static void TouchViewZoomAt(float newZoom, float anchorNx, float anchorNy)
+{
+	float u, v;
+	TouchNormalisedToBase(anchorNx, anchorNy, u, v);
+	GameController::Ref().ZoomViewAt(newZoom, { u, v });
+}
+
+// [port v100.1.5] Camera pan, shared by the one-finger camera drag
+// and the two-finger gesture's midpoint motion: the sim content
+// under the fingers tracks the fingers. The delta (normalised window
+// units) is converted to frame pixels through the base capture and
+// spent on the zoomed view's pan (GameModel::PanViewBy), which
+// clamps the visible region inside the classic 612x384 canvas.
+// This is the v100.2.2 finger-camera pan adapted to the classic
+// canvas: there is no world beyond the canvas, so a pan that
+// reaches the view's edge simply stops there, and at zoom 1 (the
+// whole canvas visible) panning does nothing.
+static void TouchCameraPanBy(float dNx, float dNy)
+{
+	if (!touchBaseValid)
+	{
+		return;
+	}
+	if (GameController::Ref().GetViewZoom() <= 1.0f)
+	{
+		return;
+	}
+	float dfx = dNx * float(touchBaseOutW) / touchBaseScaleX;
+	float dfy = dNy * float(touchBaseOutH) / touchBaseScaleY;
+	GameController::Ref().PanViewBy({ dfx, dfy });
+}
+
+static void TouchViewReset()
+{
+	GameController::Ref().ResetViewZoom();
+	touchCheckPending = true;
+}
+
+// [port] Proof, printed to stderr (visible in the device console
+// log), that the input transform is the display transform. Since
+// v100.2.1 the renderer state is always the base transform, so the
+// probes are the corners, the centre and the edge midpoints of the
+// whole game frame:
+//   - coverage, in stretch mode: a probe's window position must be
+//     the same fraction of the window as the probe is of the frame —
 //     the property the v100.1.1 build violated, because its input
 //     conversion still described a letterboxed image inside the
 //     stretched display;
-//   - agreement: TouchToLogical must map that window position back
-//     to the probe point itself.
+//   - agreement: the conversion pair must map each probe back to
+//     itself — within 1 game px through the float conversion
+//     (SDL_RenderWindowToLogical on the window position
+//     SDL_RenderLogicalToWindow produced), and within 2 game px
+//     through TouchToLogical itself, whose extra slack is the
+//     integer quantisation of the event path (window points and the
+//     final int conversion), not transform error.
+// Appended to the same line: the game-side sim view check
+// (GameModel::CheckViewTransform) — UI points map identically at
+// view zoom 1x and 8x, the sim rect's boundary is exact, and
+// visible-region corner/centre cells round-trip through the view.
+// The line reports PASS only if both halves pass.
 static void TouchCheckTransform(bool stretch, int outW, int outH)
 {
 	int winW = 0, winH = 0;
@@ -179,49 +299,55 @@ static void TouchCheckTransform(bool stretch, int outW, int outH)
 	{
 		return;
 	}
-	static const int probes[][2] = {
-		{ 0, 0 }, { WINDOWW - 1, 0 }, { 0, WINDOWH - 1 }, { WINDOWW - 1, WINDOWH - 1 },
-		{ WINDOWW / 2, WINDOWH / 2 },
-		{ WINDOWW / 2, 0 }, { WINDOWW / 2, WINDOWH - 1 },
-		{ 0, WINDOWH / 2 }, { WINDOWW - 1, WINDOWH / 2 },
+	static const float fractions[][2] = {
+		{ 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 1.0f, 1.0f },
+		{ 0.5f, 0.5f },
+		{ 0.5f, 0.0f }, { 0.5f, 1.0f },
+		{ 0.0f, 0.5f }, { 1.0f, 0.5f },
 	};
 	bool ok = true;
-	for (auto &probe : probes)
+	for (auto &frac : fractions)
 	{
+		float gx = frac[0] * float(WINDOWW);
+		float gy = frac[1] * float(WINDOWH);
 		int wx = 0, wy = 0;
-		SDL_RenderLogicalToWindow(sdl_renderer, float(probe[0]), float(probe[1]), &wx, &wy);
+		SDL_RenderLogicalToWindow(sdl_renderer, gx, gy, &wx, &wy);
 		if (stretch)
 		{
-			int expectX = int(float(probe[0]) / float(WINDOWW) * float(winW));
-			int expectY = int(float(probe[1]) / float(WINDOWH) * float(winH));
-			if (std::abs(wx - expectX) > 2 || std::abs(wy - expectY) > 2)
+			if (std::abs(float(wx) / float(winW) - frac[0]) > 0.01f ||
+			    std::abs(float(wy) / float(winH) - frac[1]) > 0.01f)
 			{
 				ok = false;
 			}
 		}
+		float fx = 0.0f, fy = 0.0f;
+		SDL_RenderWindowToLogical(sdl_renderer, wx, wy, &fx, &fy);
+		if (std::abs(fx - gx) > 1.0f || std::abs(fy - gy) > 1.0f)
+		{
+			ok = false;
+		}
 		int lx = 0, ly = 0;
 		TouchToLogical(float(wx) / float(winW), float(wy) / float(winH), lx, ly);
-		if (std::abs(lx - probe[0]) > 2 || std::abs(ly - probe[1]) > 2)
+		if (std::abs(float(lx) - gx) > 2.0f || std::abs(float(ly) - gy) > 2.0f)
 		{
 			ok = false;
 		}
 	}
-	fprintf(stderr, "[port] touch transform self-check (%s, output %dx%d): %s\n",
+	bool viewOk = GameController::Ref().CheckViewTransform();
+	auto viewPan = GameController::Ref().GetViewPan();
+	fprintf(stderr, "[port] touch transform self-check (%s, output %dx%d): %s; sim view check (zoom %.2f, pan %.0f,%.0f): %s\n",
 	        stretch ? "full-screen stretch" : "letterbox", outW, outH,
-	        ok ? "PASS" : "FAIL");
+	        ok ? "PASS" : "FAIL",
+	        double(GameController::Ref().GetViewZoom()), double(viewPan.X), double(viewPan.Y),
+	        viewOk ? "PASS" : "FAIL");
 }
 
-// Install the display transform for the current output size if it is
-// not already in place, and return whether the stretch is active.
-// Called from blit() every frame; querying the live renderer state
-// (rather than remembering what was set) makes it self-healing after
-// SDLSetScreen recreates the renderer, which resets the state to the
-// letterbox logical size.
-static bool TouchApplyDisplayTransform()
+// Install the zoom-1 (base) display transform for the current output
+// size if it is not already in place. This is exactly the state port
+// v100.1.3 shipped: the full-output stretch in landscape, the
+// logical-size letterbox otherwise.
+static void TouchInstallBaseTransform(bool stretch, int outW, int outH)
 {
-	int outW = 0, outH = 0;
-	SDL_GetRendererOutputSize(sdl_renderer, &outW, &outH);
-	bool stretch = TouchStretchActive(outW, outH);
 	int logicalW = 0, logicalH = 0;
 	SDL_RenderGetLogicalSize(sdl_renderer, &logicalW, &logicalH);
 	float scaleX = 1.f, scaleY = 1.f;
@@ -240,13 +366,64 @@ static bool TouchApplyDisplayTransform()
 	{
 		SDL_RenderSetLogicalSize(sdl_renderer, WINDOWW, WINDOWH);
 	}
-	static int checkedOutW = -1, checkedOutH = -1;
-	static bool checkedStretch = false;
-	if (outW != checkedOutW || outH != checkedOutH || stretch != checkedStretch)
+}
+
+// Capture the base transform from the renderer state that is
+// currently installed (the base install above must have run first).
+// The scale is read directly; the origin — the output position of
+// game (0, 0) — comes from SDL_RenderLogicalToWindow, converted from
+// window points to output pixels.
+static void TouchCaptureBase(bool stretch, int outW, int outH)
+{
+	float sx = 1.0f, sy = 1.0f;
+	SDL_RenderGetScale(sdl_renderer, &sx, &sy);
+	int wx = 0, wy = 0;
+	SDL_RenderLogicalToWindow(sdl_renderer, 0.0f, 0.0f, &wx, &wy);
+	int winW = 0, winH = 0;
+	SDL_GetWindowSize(sdl_window, &winW, &winH);
+	touchBaseScaleX = sx;
+	touchBaseScaleY = sy;
+	touchBaseOriginX = winW > 0 ? float(wx) * float(outW) / float(winW) : 0.0f;
+	touchBaseOriginY = winH > 0 ? float(wy) * float(outH) / float(winH) : 0.0f;
+	touchBaseStretch = stretch;
+	touchBaseOutW = outW;
+	touchBaseOutH = outH;
+	touchBaseRenderer = sdl_renderer;
+	touchBaseValid = true;
+}
+
+// Install the display transform for the current output size, and
+// return whether blit() should present through it (the stretch)
+// rather than through the upstream letterbox path. Called from
+// blit() every frame; deriving the state from the live output size
+// (rather than remembering what was set) makes it self-healing
+// after SDLSetScreen recreates the renderer, which resets the
+// state to the letterbox logical size. Since v100.2.1 this is the
+// whole story here: the installed state is always the base
+// transform, whatever the game-side sim view zoom is doing.
+static bool TouchApplyDisplayTransform()
+{
+	int outW = 0, outH = 0;
+	SDL_GetRendererOutputSize(sdl_renderer, &outW, &outH);
+	if (outW <= 0 || outH <= 0)
 	{
-		checkedOutW = outW;
-		checkedOutH = outH;
-		checkedStretch = stretch;
+		return false;
+	}
+	bool stretch = TouchStretchActive(outW, outH);
+	bool geometryChanged = outW != touchAppliedOutW || outH != touchAppliedOutH ||
+	                       sdl_renderer != touchAppliedRenderer;
+	if (geometryChanged)
+	{
+		touchCheckPending = true;
+	}
+	TouchInstallBaseTransform(stretch, outW, outH);
+	TouchCaptureBase(stretch, outW, outH);
+	touchAppliedOutW = outW;
+	touchAppliedOutH = outH;
+	touchAppliedRenderer = sdl_renderer;
+	if (touchCheckPending && !touchViewGestureActive)
+	{
+		touchCheckPending = false;
 		TouchCheckTransform(stretch, outW, outH);
 	}
 	return stretch;
@@ -258,11 +435,15 @@ void blit(pixel *vid)
 	SDL_UpdateTexture(sdl_texture, nullptr, vid, WINDOWW * sizeof (Uint32));
 #ifdef TPT_IOS
 	// [port] Present through the shared display/input transform (see
-	// TouchApplyDisplayTransform above). In stretch mode the renderer
-	// state already describes the full-output stretch, so a plain
-	// full-target copy fills the screen, and the state is left in
-	// place afterwards for input conversion. In letterbox mode the
+	// TouchApplyDisplayTransform above). When it manages the
+	// presentation (the landscape stretch) the renderer state
+	// already describes the mapping, so a plain full-target copy
+	// presents through it, and the state is left in place afterwards
+	// for input conversion. In the letterbox orientation the
 	// upstream path below runs, with the letterbox state installed.
+	// The frame texture itself already contains any sim view zoom:
+	// GameView applied it while drawing the sim into the frame
+	// (v100.2.1), so presentation never needs to know about it.
 	if (TouchApplyDisplayTransform())
 	{
 		SDL_RenderClear(sdl_renderer);
@@ -476,37 +657,78 @@ void SDLSetScreen()
 // input share one transform by construction; see the block above
 // blit() for the details and for the v100.1.1 mismatch this replaced.
 //
-//   tap              -> left click
-//   drag             -> left-button drag (draws in the simulation, drags
-//                       scroll panels via the upstream TouchUI panning,
-//                       scrolls the tool strip via its mouse-position logic)
-//   long press       -> middle click (picks/samples the element under the
-//                       finger; the desktop middle-click behaviour)
-//   two-finger tap   -> right click (draws with the secondary element,
-//                       the eraser by default)
-//   pinch            -> mouse wheel at the pinch midpoint (brush size, or
-//                       zoom window size while the zoom window is up)
-//   two-finger drag  -> mouse wheel at the midpoint (scrolls panels)
+// Port v100.1.5 (finger-camera routing from v100.2.2) splits the
+// two pointer kinds by
+// job, after every attempt to share one path leaked: a finger drag
+// meant to move the camera kept crossing the press-decision radius
+// and placing elements instead. Now the routing is structural — a
+// touch classified as a finger whose touchdown is inside the sim rect
+// (with the game view on top; a dialog or menu window makes every
+// touch a UI touch) is a CAMERA stroke: it is latched as one at the
+// press decision and from then on feeds only the camera. No finger
+// event in the sim area is ever translated into an engine mouse
+// event, under any classification, threshold or timing:
 //
-// While a one-finger drag draws in the simulation, the game's own zoom
-// window (the desktop magnifier) is switched on and follows the finger, so
-// the finger does not hide the exact cells being placed; it is switched
-// back off when the stroke ends, unless the user had it on already.
+//   one-finger drag in the simulation area
+//                    -> camera pan, and nothing else: the content
+//                       tracks the finger — zoomed in, it pans the
+//                       zoomed view within the classic canvas and
+//                       stops at the canvas edge; at zoom 1 the
+//                       whole canvas is visible, so it does nothing
+//                       (TouchCameraPanBy)
+//   one-finger tap in the simulation area
+//                    -> nothing (no tap-to-place)
+//   one-finger hold in the simulation area
+//                    -> nothing (no finger long-press pick; the pick
+//                       is the Pencil's, below)
+//   tap outside the simulation area
+//                    -> left click (buttons, palette, menus, dialogs)
+//   drag outside the simulation area
+//                    -> left-button drag (scrolls panels via the
+//                       upstream TouchUI panning, scrolls the tool
+//                       strip via its mouse-position logic)
+//   pinch in the simulation area
+//                    -> zoom the view (1x-8x), centred on the pinch
+//                       midpoint: the game point under the fingers
+//                       stays under the fingers. Since port v100.1.4
+//                       the pinch no longer resizes the brush; brush
+//                       size is set in the game's own brush menu.
+//   two-finger drag in the simulation area
+//                    -> pan the camera (same pan as the
+//                       one-finger drag), alongside any pinch
+//   two-finger tap   -> nothing on its own; a second two-finger tap
+//                       within 400 ms (a double tap) resets the view
+//                       to full size (zoom 1). Before v100.2.2 a single
+//                       two-finger tap right-clicked (drew with the
+//                       secondary element); that placement path is
+//                       gone with the rest of finger placement.
+//   pinch / two-finger drag starting outside the simulation area
+//                    -> mouse wheel at the midpoint, as before (scrolls
+//                       panels and menus; the view does not move)
+//
+// A stroke's routing is decided once, at the press decision in
+// TouchFingerMoved / TouchFingerUp / TouchUpdate, from the pressure
+// classification and the touchdown point at that moment, and then
+// latched: a stroke that begins as a finger stays camera-only in the
+// sim area even if it later reports pressure, and a Pencil stroke
+// never pans the camera.
 //
 // Apple Pencil: SDL2's UIKit backend reports the Pencil as a DIRECT touch
 // device, exactly like a finger (SDL_GetTouchDeviceType cannot tell them
 // apart), but it forwards the raw UITouch.force as the event pressure —
 // and on iPad a finger always reports force 0 while a Pencil reports its
 // real force. A slot that reports pressure is therefore treated as a
-// Pencil. A Pencil is a full pointing device, exactly like a finger: a
-// tap is a click anywhere (palette, buttons, dialogs), delivered at the
-// exact tip-down position, and a stroke presses at the exact tip-down
-// position and draws from there. The finger magnifier is never switched
-// on for it, and, if the Touch.PencilPressureBrush pref is enabled, its
-// pressure drives the brush size for the duration of the stroke. The one
-// difference from a finger is a smaller hold radius (see TouchFingerMoved
-// for how a press is decided between tap, hold and drag, and why the
-// radius must not be zero).
+// Pencil. The Pencil is the drawing tool and a full pointing device:
+// a tap is a click anywhere (palette, buttons, dialogs), delivered at
+// the exact tip-down position; a stroke presses at the exact tip-down
+// position and draws from there, at any view zoom; a long press picks
+// /samples the element under the tip (the desktop middle-click
+// behaviour). The finger magnifier is never switched on for it, and,
+// if the Touch.PencilPressureBrush pref is enabled, its pressure
+// drives the brush size for the duration of the stroke. Its one
+// difference from a mouse is a smaller hold radius (see
+// TouchFingerMoved for how a press is decided between tap, hold and
+// drag, and why the radius must not be zero).
 //
 // See CHANGES.md.
 namespace
@@ -515,6 +737,9 @@ namespace
 	constexpr int touchPencilHoldRadius = 6;  // same for a Pencil: smaller (its tip has no settle transient), never 0
 	constexpr Uint32 touchLongPressMs = 450; // hold time for a long press (pick)
 	constexpr Uint32 touchTapMaxMs = 350;    // max duration of a two-finger tap
+	constexpr Uint32 touchDoubleTapMs = 400; // two two-finger taps this close together reset the view
+	constexpr float touchGestureTapDrift = 0.05f;   // max |pinch distance change| for a gesture to count as a tap
+	constexpr float touchGestureTapMidMove = 14.0f; // max midpoint movement (window points) for a gesture to count as a tap
 	constexpr int touchWheelStepPx = 12;     // pinch/drag distance per wheel step
 	constexpr float touchPencilPressureMin = 0.05f; // UITouch.force above this means Apple Pencil (fingers report 0 on iPad)
 	constexpr float touchPencilForceMax = 4.1667f;  // UITouch.maximumPossibleForce for Apple Pencil
@@ -525,8 +750,12 @@ namespace
 		bool active = false;
 		bool dragging = false; // a left-button press is currently held for this finger
 		bool consumed = false; // long press fired, or this finger is a gesture leftover
+		bool camera = false;   // [port v100.2.2] latched camera stroke: a finger in the sim area; feeds only the camera, never the engine
+		bool startInSim = false; // [port v100.2.2] the touchdown was inside the sim rect with the game view on top (see TouchFingerDown)
 		int startX = 0, startY = 0; // logical coordinates
 		int x = 0, y = 0;           // logical coordinates
+		float nx = 0, ny = 0;       // normalised window position (0..1)
+		float startNx = 0, startNy = 0; // normalised touchdown position (camera pan measures from here at the latch)
 		Uint32 downTime = 0;
 		bool isPencil = false; // latched once this slot reports pressure (see TouchNotePressure)
 		float pressure = 0;    // last raw UITouch.force reported for this slot
@@ -537,12 +766,20 @@ namespace
 		TouchFinger fingers[2];
 		int fingerCount = 0;
 		bool gesture = false;      // two fingers are down
-		bool gestureMoved = false; // the gesture turned into a pinch/drag
+		bool gestureMoved = false; // the gesture turned into a pinch/drag (not a tap)
 		Uint32 gestureStartTime = 0;
 		int gestureLastDist = 0;
 		int gestureMidY = 0;
 		int pinchRemainder = 0; // pinch distance not yet emitted as wheel steps
 		int dragRemainder = 0;  // two-finger drag not yet emitted as wheel steps
+		bool gestureZoom = false;   // the gesture started in the simulation area: it zooms/pans the view
+		float gestureStartDist = 0; // finger distance (window points) at gesture start
+		float gestureLastDistF = 0; // finger distance at the previous motion event
+		float gestureStartMidNx = 0, gestureStartMidNy = 0; // normalised midpoint at gesture start
+		float gestureLastMidNx = 0, gestureLastMidNy = 0;   // normalised midpoint at the previous motion event
+		float gestureMaxDrift = 0;    // largest |distance / start distance - 1| seen (tap detection)
+		float gestureMaxMidMove = 0;  // largest midpoint displacement from the start (window points; tap detection)
+		Uint32 lastTwoFingerTapTime = 0; // for two-finger double tap (view reset)
 		bool autoZoom = false;  // the touch layer switched the zoom window on
 		bool pencilBrushActive = false; // a Pencil stroke is pressure-sizing the brush
 		ui::Point pencilBaseBrush{ 0, 0 };    // the user's brush size, restored when the stroke ends
@@ -552,6 +789,18 @@ namespace
 
 	// TouchToLogical is defined above blit(), next to the shared
 	// display/input transform it converts through.
+
+	// [port v100.2.2] Whether the game view is the window on top. When
+	// a dialog, menu or activity window is up instead, every touch is
+	// a UI touch wherever it lands: the sim rect test that routes
+	// fingers to the camera only applies to the bare game view. (The
+	// game's own palette lives outside the sim rect — the tool strip
+	// at x >= XRES, the bottom bar at y >= YRES — so nothing the game
+	// view itself shows inside the rect is a UI target.)
+	bool TouchGameViewOnTop()
+	{
+		return ui::Engine::Ref().GetWindow() == GameController::Ref().GetView();
+	}
 
 	void TouchMouseDown(int x, int y, unsigned button)
 	{
@@ -680,7 +929,13 @@ namespace
 		if (f.startX < XRES && f.startY < YRES && !f.isPencil)
 		{
 			// drawing in the simulation: bring up the magnifier (fingers
-			// only; a Pencil tip is exact and gets no magnifier)
+			// only; a Pencil tip is exact and gets no magnifier).
+			// Since v100.2.2 this no longer fires for any touch stroke:
+			// a finger that starts in the sim area is a camera stroke
+			// and never reaches this function, and a Pencil is excluded
+			// by the test itself. The guard stays as the rule it states
+			// (a real mouse is unaffected either way; it never comes
+			// through here).
 			TouchSetAutoZoom(true);
 		}
 		TouchBeginPressureBrush(f);
@@ -696,6 +951,32 @@ namespace
 		auto &b = touchState.fingers[1];
 		int dx = a.x - b.x, dy = a.y - b.y;
 		return int(std::sqrt(float(dx * dx + dy * dy)));
+	}
+
+	// Distance between the two gesture fingers in window points
+	// (normalised positions scaled by the window size): the space the
+	// pinch ratio and the tap thresholds are judged in, undistorted
+	// by the game's non-uniform display stretch.
+	float TouchFingerDistancePoints()
+	{
+		auto &a = touchState.fingers[0];
+		auto &b = touchState.fingers[1];
+		int winW = 0, winH = 0;
+		SDL_GetWindowSize(sdl_window, &winW, &winH);
+		float dx = (a.nx - b.nx) * float(winW);
+		float dy = (a.ny - b.ny) * float(winH);
+		return std::sqrt(dx * dx + dy * dy);
+	}
+
+	// A normalised midpoint's displacement from the gesture's start
+	// midpoint, in window points.
+	float TouchMidpointMovePoints(float midNx, float midNy)
+	{
+		int winW = 0, winH = 0;
+		SDL_GetWindowSize(sdl_window, &winW, &winH);
+		float dx = (midNx - touchState.gestureStartMidNx) * float(winW);
+		float dy = (midNy - touchState.gestureStartMidNy) * float(winH);
+		return std::sqrt(dx * dx + dy * dy);
 	}
 
 	void TouchFingerDown(const SDL_TouchFingerEvent &tf)
@@ -718,6 +999,13 @@ namespace
 			f.active = true;
 			f.startX = f.x = x;
 			f.startY = f.y = y;
+			f.nx = f.startNx = tf.x;
+			f.ny = f.startNy = tf.y;
+			// [port v100.2.2] Where this stroke may route is decided
+			// from the touchdown: inside the sim rect, with the game
+			// view on top, a finger is camera-only (see the header
+			// comment). Decided here, used at the press decision.
+			f.startInSim = x >= 0 && x < XRES && y >= 0 && y < YRES && TouchGameViewOnTop();
 			f.downTime = SDL_GetTicks();
 			TouchNotePressure(f, tf.pressure);
 			touchState.fingerCount = 1;
@@ -734,6 +1022,8 @@ namespace
 			f1.consumed = true;
 			f1.startX = f1.x = x;
 			f1.startY = f1.y = y;
+			f1.nx = f1.startNx = tf.x;
+			f1.ny = f1.startNy = tf.y;
 			f1.downTime = SDL_GetTicks();
 			TouchNotePressure(f1, tf.pressure);
 			touchState.fingerCount = 2;
@@ -744,6 +1034,21 @@ namespace
 			touchState.gestureMidY = (f0.y + f1.y) / 2;
 			touchState.pinchRemainder = 0;
 			touchState.dragRemainder = 0;
+			// A gesture that starts in the simulation area drives the
+			// view (pinch zooms, drag pans); one that starts outside
+			// it (the tool strip, the menus) keeps the wheel behaviour
+			// it had before the view could zoom. With a dialog or menu
+			// window on top, every gesture is a UI gesture (wheel),
+			// wherever its midpoint lands.
+			int midX = (f0.startX + f1.startX) / 2;
+			int midY = (f0.startY + f1.startY) / 2;
+			touchState.gestureZoom = midX >= 0 && midX < XRES && midY >= 0 && midY < YRES && TouchGameViewOnTop();
+			touchState.gestureStartDist = touchState.gestureLastDistF = TouchFingerDistancePoints();
+			touchState.gestureStartMidNx = touchState.gestureLastMidNx = (f0.nx + f1.nx) / 2.0f;
+			touchState.gestureStartMidNy = touchState.gestureLastMidNy = (f0.ny + f1.ny) / 2.0f;
+			touchState.gestureMaxDrift = 0.0f;
+			touchState.gestureMaxMidMove = 0.0f;
+			touchViewGestureActive = true;
 		}
 		// third and further fingers are ignored
 	}
@@ -765,13 +1070,57 @@ namespace
 		{
 			return;
 		}
+		float prevNx = finger->nx, prevNy = finger->ny; // [port v100.2.2] for the camera pan delta
 		finger->x = x;
 		finger->y = y;
+		finger->nx = tf.x;
+		finger->ny = tf.y;
 		TouchNotePressure(*finger, tf.pressure);
 		if (touchState.gesture)
 		{
 			auto &f0 = touchState.fingers[0];
 			auto &f1 = touchState.fingers[1];
+			if (touchState.gestureZoom)
+			{
+				// View gesture: spread/pinch zooms about the midpoint
+				// (the game point under it stays under it), and the
+				// midpoint's own movement pans the camera — the one
+				// pan within the classic canvas (a no-op at zoom
+				// 1). Nothing is forwarded to the
+				// engine; whether this was really a zoom/pan or just
+				// a fat two-finger tap is decided by how far things
+				// moved, in TouchFingerUp.
+				float midNx = (f0.nx + f1.nx) / 2.0f;
+				float midNy = (f0.ny + f1.ny) / 2.0f;
+				float dist = TouchFingerDistancePoints();
+				if (touchState.gestureLastDistF > 0.0f && dist > 0.0f)
+				{
+					TouchViewZoomAt(GameController::Ref().GetViewZoom() * dist / touchState.gestureLastDistF, midNx, midNy);
+				}
+				TouchCameraPanBy(midNx - touchState.gestureLastMidNx, midNy - touchState.gestureLastMidNy);
+				if (touchState.gestureStartDist > 0.0f)
+				{
+					float drift = std::fabs(dist / touchState.gestureStartDist - 1.0f);
+					if (drift > touchState.gestureMaxDrift)
+					{
+						touchState.gestureMaxDrift = drift;
+					}
+				}
+				float midMove = TouchMidpointMovePoints(midNx, midNy);
+				if (midMove > touchState.gestureMaxMidMove)
+				{
+					touchState.gestureMaxMidMove = midMove;
+				}
+				if (touchState.gestureMaxDrift > touchGestureTapDrift ||
+				    touchState.gestureMaxMidMove > touchGestureTapMidMove)
+				{
+					touchState.gestureMoved = true;
+				}
+				touchState.gestureLastDistF = dist;
+				touchState.gestureLastMidNx = midNx;
+				touchState.gestureLastMidNy = midNy;
+				return;
+			}
 			int midX = (f0.x + f1.x) / 2;
 			int midY = (f0.y + f1.y) / 2;
 			int dist = TouchFingerDistance();
@@ -809,6 +1158,15 @@ namespace
 		{
 			return;
 		}
+		if (finger->camera)
+		{
+			// [port v100.2.2] A camera stroke: the finger's motion is
+			// spent on the camera, all of it, and nothing reaches the
+			// engine. This branch is the whole guarantee — a latched
+			// camera finger has no path to a mouse event below.
+			TouchCameraPanBy(finger->nx - prevNx, finger->ny - prevNy);
+			return;
+		}
 		if (!finger->dragging)
 		{
 			// A press stays undecided until it is released (a tap),
@@ -842,11 +1200,30 @@ namespace
 			// TouchBeginDrag presses at the recorded start point and
 			// moves to the current point, so no drawn content or pan
 			// displacement is lost to the deferral.
+			//
+			// [port v100.2.2] This radius crossing is also the routing
+			// decision for the whole stroke, made once and latched:
+			// a press classified as a finger (no pressure yet) that
+			// started inside the sim area becomes a CAMERA stroke —
+			// it pans, measured from the touchdown point so the
+			// deferred motion is spent in full — and never becomes a
+			// mouse drag, even if pressure (a Pencil classification)
+			// arrives later. Everything else becomes a mouse drag as
+			// before: a Pencil anywhere, and a finger outside the
+			// sim area (scroll panels, the tool strip).
 			int radius = finger->isPencil ? touchPencilHoldRadius : touchHoldRadius;
 			int dx = finger->x - finger->startX, dy = finger->y - finger->startY;
 			if (dx * dx + dy * dy >= radius * radius)
 			{
-				TouchBeginDrag(*finger);
+				if (!finger->isPencil && finger->startInSim)
+				{
+					finger->camera = true;
+					TouchCameraPanBy(finger->nx - finger->startNx, finger->ny - finger->startNy);
+				}
+				else
+				{
+					TouchBeginDrag(*finger);
+				}
 			}
 		}
 		else
@@ -862,15 +1239,34 @@ namespace
 		TouchToLogical(tf.x, tf.y, x, y);
 		if (touchState.gesture)
 		{
-			// first release ends the gesture; a quick, still two-finger
-			// press is a tap -> right click where the first finger landed
+			// First release ends the gesture. A quick, still two-finger
+			// press is a tap: on its own it does nothing ([port
+			// v100.2.2] — before this version it right-clicked where
+			// the first finger landed, drawing with the secondary
+			// element; finger placement is gone), but it arms the
+			// tap pairing, and a second such tap in quick succession
+			// is a double tap and resets the view. A gesture that
+			// zoomed or panned is neither, and breaks any tap pairing.
 			if (!touchState.gestureMoved && SDL_GetTicks() - touchState.gestureStartTime < touchTapMaxMs)
 			{
-				auto &f0 = touchState.fingers[0];
-				TouchMouseDown(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
-				TouchMouseUp(f0.startX, f0.startY, SDL_BUTTON_RIGHT);
+				Uint32 now = SDL_GetTicks();
+				if (now - touchState.lastTwoFingerTapTime < touchDoubleTapMs)
+				{
+					TouchViewReset();
+					touchState.lastTwoFingerTapTime = 0;
+				}
+				else
+				{
+					touchState.lastTwoFingerTapTime = now;
+				}
+			}
+			else if (touchState.gestureMoved)
+			{
+				touchState.lastTwoFingerTapTime = 0;
 			}
 			touchState.gesture = false;
+			touchViewGestureActive = false;
+			touchCheckPending = true; // verify the settled view state
 			// Whichever finger is still down stays consumed until it is
 			// released; compact it into slot 0 so the single-finger logic
 			// below (and TouchUpdate) only ever has to look there.
@@ -905,7 +1301,12 @@ namespace
 			}
 			f.x = x;
 			f.y = y;
-			if (f.dragging)
+			if (f.camera)
+			{
+				// [port v100.2.2] A camera stroke ends silently: no
+				// click, no placement, nothing for the engine.
+			}
+			else if (f.dragging)
 			{
 				TouchMouseMove(x, y);
 				TouchMouseUp(x, y, SDL_BUTTON_LEFT);
@@ -915,16 +1316,28 @@ namespace
 			}
 			else if (!f.consumed)
 			{
-				// a tap: press and release in place, with no mouse motion
-				// in between, so the upstream click machinery (down and
-				// up on the same component, pointer never leaving it)
-				// fires exactly as for a mouse click. A Pencil tap is
-				// delivered at the exact tip-down position; a finger tap
-				// at the release position (a fingertip has no exact point).
-				int tx = f.isPencil ? f.startX : x;
-				int ty = f.isPencil ? f.startY : y;
-				TouchMouseDown(tx, ty, SDL_BUTTON_LEFT);
-				TouchMouseUp(tx, ty, SDL_BUTTON_LEFT);
+				if (!f.isPencil && f.startInSim)
+				{
+					// [port v100.2.2] A finger tap in the simulation
+					// area does nothing: fingers are camera-only
+					// there. (A tap that latched the Pencil
+					// classification on the way — pressure reported
+					// while held — is a Pencil tap and clicks below,
+					// at the exact tip-down position.)
+				}
+				else
+				{
+					// a tap: press and release in place, with no mouse motion
+					// in between, so the upstream click machinery (down and
+					// up on the same component, pointer never leaving it)
+					// fires exactly as for a mouse click. A Pencil tap is
+					// delivered at the exact tip-down position; a finger tap
+					// at the release position (a fingertip has no exact point).
+					int tx = f.isPencil ? f.startX : x;
+					int ty = f.isPencil ? f.startY : y;
+					TouchMouseDown(tx, ty, SDL_BUTTON_LEFT);
+					TouchMouseUp(tx, ty, SDL_BUTTON_LEFT);
+				}
 			}
 			f.active = false;
 			touchState.fingerCount = 0;
@@ -932,12 +1345,21 @@ namespace
 		}
 	}
 
-	// Called every frame from EngineProcess: turns a held finger into a
+	// Called every frame from EngineProcess: turns a held press into a
 	// long press (middle click = pick/sample element). A press reaches
 	// this only if it never left the hold radius (see TouchFingerMoved):
 	// wander inside the radius is the natural settle and tremble of a
 	// held finger, not the start of a drag, and it does not reset the
 	// hold timer, which runs from the touchdown time.
+	//
+	// [port v100.2.2] In the sim area the pick is the Pencil's alone: a
+	// held finger there is a camera stroke that happens to be
+	// stationary, and firing a middle click for it would be finger
+	// placement by another name. The guard is on the classification at
+	// the moment of the check, so a press that starts feather-light
+	// and latches the Pencil classification while held still gets its
+	// pick when the hold time elapses. Outside the sim area nothing
+	// changes: a held finger keeps the middle-click behaviour it had.
 	void TouchUpdate()
 	{
 		if (touchState.gesture || touchState.fingerCount != 1)
@@ -946,6 +1368,10 @@ namespace
 		}
 		auto &f = touchState.fingers[0];
 		if (!f.active || f.dragging || f.consumed)
+		{
+			return;
+		}
+		if (f.camera || (!f.isPencil && f.startInSim))
 		{
 			return;
 		}

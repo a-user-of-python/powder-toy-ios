@@ -218,6 +218,12 @@ public:
 	ui::Point GetCurrentMouse() { return currentMouse; }
 	ui::Point lineSnapCoords(ui::Point point1, ui::Point point2);
 	ui::Point rectSnapCoords(ui::Point point1, ui::Point point2);
+	// [port v100.2.1] The snap functions' first point: drawPoint1 is
+	// already a translated sim cell; upstream re-runs it through
+	// PointTranslate (a magnifier-only remap), but under the sim view
+	// zoom that would convert the cell a second time and shift the
+	// anchor, so the stored cell is used as-is when zoomed.
+	ui::Point SnapAnchor(ui::Point point);
 
 	void AttachController(GameController * _c){ c = _c; }
 	void NotifyRendererChanged(GameModel * sender);
